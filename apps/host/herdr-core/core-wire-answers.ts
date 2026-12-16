@@ -794,12 +794,11 @@ export function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurn
       return { type: "workspace_created", ...pane };
     },
     async "tab.create"(params, _hand, beforeWrite) {
-      // App and SDK writes carry the runtime guard. Check ownership in the same
-      // read that selects their workspace, before starting the shell.
+      // App and SDK writes carry the runtime guard. Not ownRead: the Herdr app adopts a labeled shell
+      // as a new tab, so a tab is added where it arranges the core too, as a workspace is.
       const { tab, root_pane } = await guardedLayouts(beforeWrite).createTab(
         paneIdOf(params, "workspace_id"),
         { name: shellName(params), cwd: cwdOf(params), env: envOf(params), labels: moveLabel(params) },
-        beforeWrite ? ownRead : read,
       );
       return { type: "tab_created", tab, root_pane };
     },

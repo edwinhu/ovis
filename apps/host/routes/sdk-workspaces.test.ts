@@ -56,12 +56,28 @@ it("rejects missing targets without creating a replacement tab or pane", () =>
     expect((await sessionSnapshot()).panes.map(pane => pane.pane_id)).toEqual(["t1"]);
   }));
 
-it("refuses tab and split requests after another app takes the layout, before starting a shell", () =>
-  workspace(async ({ sdk, app, core }) => {
+it("refuses a split after another app takes the layout, before starting a shell", () =>
+  workspace(async ({ app, core }) => {
     core.docs.set("herdr-app", { value: { spaces: [] }, version: 1 });
     await expect(app.panes.splitPane("t1", "right")).rejects.toMatchObject({ code: "unsupported" });
-    await expect(sdk.workspaces.createTab("w")).rejects.toMatchObject({ kind: "unsupported" });
     expect((await sessionSnapshot()).panes.map(pane => pane.pane_id)).toEqual(["t1"]);
+    expect(core.herdrAppWrites).toEqual([]);
+  }));
+
+// The Herdr app adopts any terminal labeled with a space it has and a tab id it does not know as a
+// new tab of that space: a tab writes no document, so it is not refused where the app arranges the core.
+it("adds app and SDK tabs by label after the Herdr app takes the layout, writing none of its document", () =>
+  workspace(async ({ sdk, app, core }) => {
+    core.docs.set("herdr-app", { value: { spaces: [] }, version: 1 });
+    const [user, agent] = await Promise.all([
+      app.workspaces.createTab({ workspace_id: "w", label: "logs" }),
+      sdk.workspaces.createTab("w", { label: "build" }),
+    ]);
+    expect([user.workspace_id, agent.workspace_id]).toEqual(["w", "w"]);
+    const tabs = [user.pane_id, agent.pane_id].map(pane => core.terminal(pane).labels);
+    expect(tabs.map(labels => labels["herdr.space"])).toEqual(["w", "w"]);
+    expect(new Set([...tabs.map(labels => labels["herdr.tab"]), "original"]).size).toBe(3);
+    expect((await sessionSnapshot()).panes.map(pane => pane.pane_id).sort()).toEqual(["t1", user.pane_id, agent.pane_id].sort());
     expect(core.herdrAppWrites).toEqual([]);
   }));
 
