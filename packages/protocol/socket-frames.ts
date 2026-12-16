@@ -228,7 +228,7 @@ export type ClientConnectionEventKind = "connect" | "open" | "connect_timeout" |
   | "pagehide" | "pageshow" | "hidden" | "visible" | "online" | "probe" | "probe_retry"
   | "probe_overdue" | "probe_drop" | "pong" | "submit_sent" | "submit_result" | "submit_timeout"
   | "submit_disconnect" | "input_held" | "probe_input_blocked" | "closing_wait"
-  | "resume_held" | "resume_released" | "submit_lookup";
+  | "resume_held" | "resume_released" | "submit_lookup" | "upload_failed";
 export interface ClientConnectionEvent {
   seq: number;
   at: number;
@@ -245,6 +245,10 @@ export interface ClientConnectionEvent {
   result?: "ok" | "refused" | "pending" | "unknown";
   /** a refused submit's result code (`disconnected`, `input_draft`…), never its message */
   error?: string;
+  /** `upload_failed`: the pane the file was for, its media type and its size, never its name */
+  pane_id?: string;
+  content_type?: string;
+  bytes?: number;
 }
 export interface ClientConnectionTrace {
   client_id: string;

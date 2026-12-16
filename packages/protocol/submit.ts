@@ -9,6 +9,9 @@ export type SubmitDelivery = NonNullable<SubmitFrame["delivery"]>;
 export const SUBMIT_TIMEOUT_MS = 90_000;
 /** A connection trace event's `error` (ClientConnectionEvent): a result code, never text. */
 export const TRACE_ERROR = /^[a-z][a-z0-9_]{0,63}$/u;
+/** A connection trace event's `pane_id` and `content_type` (an `upload_failed`'s pane and media type). */
+export const TRACE_PANE_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/u;
+export const TRACE_CONTENT_TYPE = /^[a-z0-9][a-z0-9.+-]{0,63}\/[a-z0-9][a-z0-9.+-]{0,63}$/u;
 
 export const NATIVE_QUEUE_KEYS = {
   claude: ["Enter"], agy: ["Enter"], grok: ["Enter"],

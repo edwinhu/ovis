@@ -254,8 +254,8 @@ export function createPanesRequests(http: HostHttp) {
     return transcript(getJson, machineId, paneId, { lines, source, format: "text", signal });
   }
 
-  function uploadAttachment(paneId: string, data: string, contentType: string, machineId: string, name?: string): Promise<{ path: string }> {
-    return postJson(machinePath(machineId, "pane/image"), attachment(paneId, data, contentType, name));
+  function uploadAttachment(paneId: string, data: string, contentType: string, machineId: string, name?: string, signal?: AbortSignal): Promise<{ path: string }> {
+    return postJson(machinePath(machineId, "pane/image"), attachment(paneId, data, contentType, name), signal);
   }
 
   function readPage(url: string, options: Parameters<typeof readConversation>[2]) {

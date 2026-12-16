@@ -1,8 +1,8 @@
 import type { ClientConnectionEvent, ClientConnectionEventKind, ClientConnectionTrace } from "../../../packages/protocol/protocol.ts";
 import { badRequest, jsonResponse } from "../platform/http.ts";
-import { TRACE_ERROR } from "../../../packages/protocol/submit.ts";
+import { TRACE_CONTENT_TYPE, TRACE_ERROR, TRACE_PANE_ID } from "../../../packages/protocol/submit.ts";
 
-const KINDS: readonly ClientConnectionEventKind[] = ["connect", "open", "connect_timeout", "close", "socket_error", "pagehide", "pageshow", "hidden", "visible", "online", "probe", "probe_retry", "probe_overdue", "probe_drop", "pong", "submit_sent", "submit_result", "submit_timeout", "submit_disconnect", "input_held", "probe_input_blocked", "closing_wait", "resume_held", "resume_released", "submit_lookup"];
+const KINDS: readonly ClientConnectionEventKind[] = ["connect", "open", "connect_timeout", "close", "socket_error", "pagehide", "pageshow", "hidden", "visible", "online", "probe", "probe_retry", "probe_overdue", "probe_drop", "pong", "submit_sent", "submit_result", "submit_timeout", "submit_disconnect", "input_held", "probe_input_blocked", "closing_wait", "resume_held", "resume_released", "submit_lookup", "upload_failed"];
 const MAX_BYTES = 8192;
 // Report bodies read at once, server-wide: 16 x 8 KiB at most, whatever peer keys callers rotate.
 const MAX_READING = 16;
@@ -25,7 +25,7 @@ function readTrace(value: unknown): ClientConnectionTrace | null {
       seq: row.seq, at: row.at, connection: row.connection, kind: row.kind as ClientConnectionEventKind,
       socket_state: row.socket_state, visibility: row.visibility as ClientConnectionEvent["visibility"], online: row.online,
     };
-    for (const field of ["code", "elapsed_ms", "pending", "request_id", "attempt"] as const) {
+    for (const field of ["code", "elapsed_ms", "pending", "request_id", "attempt", "bytes"] as const) {
       if (row[field] !== undefined) {
         if (!integer(row[field], 604_800_000)) return null;
         event[field] = row[field];
@@ -38,6 +38,11 @@ function readTrace(value: unknown): ClientConnectionTrace | null {
     if (row.error !== undefined) {
       if (typeof row.error !== "string" || !TRACE_ERROR.test(row.error)) return null;
       event.error = row.error;
+    }
+    for (const [field, shape] of [["pane_id", TRACE_PANE_ID], ["content_type", TRACE_CONTENT_TYPE]] as const) {
+      if (row[field] === undefined) continue;
+      if (typeof row[field] !== "string" || !shape.test(row[field])) return null;
+      event[field] = row[field];
     }
     events.push(event);
   }

@@ -1,7 +1,9 @@
 import { afterEach, expect, it, jest } from "bun:test";
 import { MAX_ATTACHMENT_BYTES } from "../../../../packages/protocol/attachments.ts";
 import { NOTICE_VERSION } from "../../../../packages/protocol/telemetry-notice.ts";
-import { AttachmentTooLargeError, cancelUsageLogin, changeTelemetry, errorFrom, fetchAgentCatalog, fetchAgentKinds, fetchMovePlan, fetchPanePromptState, fetchTelemetry, movePaneBeside, addAddressPc, openAccountPc, requestRelay, securityNoticeSeen, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { AttachmentTooLargeError, cancelUsageLogin, changeTelemetry, errorFrom, fetchAgentCatalog, fetchAgentKinds, fetchMovePlan, fetchPanePromptState, fetchTelemetry, movePaneBeside, addAddressPc, openAccountPc, requestRelay, securityNoticeSeen, swapPaneWith, uploadDeadlineMs, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { ConnectionTrace } from "./connectionTrace.ts";
+import type { ClientConnectionTrace } from "../../../../packages/protocol/protocol.ts";
 import { ApiError } from "@ovis/sdk/host";
 import { chatReadDeadlineMs } from "./chatReadDeadline.ts";
 import { movingHerdrFocusOn } from "./followFocus.ts";
@@ -439,4 +441,41 @@ it("says an open of a window PC was pressed only when it was", async () => {
   await openAccountPc(pc, "key", new AbortController().signal);
   await openAccountPc(pc, "key", new AbortController().signal, undefined, true);
   expect(pressed).toEqual([undefined, true]);
+});
+
+// regression: a phone's upload whose POST stalled held the tile at "Uploading" and kept Attach and Send off for good
+it("gives up a stalled attachment upload at its deadline, so the composer's Attach and Send come back", async () => {
+  jest.useFakeTimers();
+  const requests = heldFetch();
+  const file = new File([new Uint8Array(3000)], "shot.png", { type: "image/png" });
+  const upload = uploadPaneImage("t1", file).catch((error: unknown) => error);
+  for (let turn = 0; turn < 20 && requests.length === 0; turn++) await new Promise((resolve) => setImmediate(resolve));
+  const request = requests[0];
+  if (request === undefined) throw new Error("Expected an upload request");
+  // its body: 3000 bytes as base64
+  const deadline = uploadDeadlineMs(4000);
+  expect(deadline).toBeGreaterThanOrEqual(30_000);
+  jest.advanceTimersByTime(deadline - 1);
+  expect(request.signal.aborted).toBe(false);
+  jest.advanceTimersByTime(1);
+  expect(request.signal.aborted).toBe(true);
+  const failure = await upload;
+  expect(failure).toMatchObject({ name: "TimeoutError" });
+  expect((failure as DOMException).message).toBe(t("The upload did not finish in time. Try again."));
+});
+
+it("gives a larger upload longer, at a slow mobile link's pace", () => {
+  expect(uploadDeadlineMs(43 * 1024 * 1024)).toBeGreaterThan(uploadDeadlineMs(1024 * 1024) + 600_000);
+});
+
+it("records a failed upload in the connection trace with its pane, type, size and code, never its name", async () => {
+  const sent: ClientConnectionTrace[] = [];
+  const trace = new ConnectionTrace("ws://127.0.0.1/ws", () => ({ connection: 1, socket_state: 1, visibility: "visible", online: true }), async (batch) => { sent.push(batch); return 204; });
+  try {
+    globalThis.fetch = (async () => Response.json({ error: { code: "invalid_image", message: "file does not contain a supported raster image" } }, { status: 400 })) as unknown as typeof fetch;
+    const refused = await uploadPaneImage("t7", new File([new Uint8Array(3000)], "private-name.png", { type: "image/png" })).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(ApiError);
+    expect(sent.at(-1)?.events.at(-1)).toMatchObject({ kind: "upload_failed", pane_id: "t7", content_type: "image/png", bytes: 3000, error: "invalid_image", code: 400 });
+    expect(JSON.stringify(sent)).not.toContain("private-name");
+  } finally { trace.close(); }
 });

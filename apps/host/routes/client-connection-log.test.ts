@@ -19,6 +19,17 @@ describe("operator-local client diagnostic endpoint", () => {
     expect(JSON.parse(lines[0]!)).toEqual({ time: "1970-01-01T00:00:01.000Z", event: "client.connection_trace", client_reported: true, ...body() });
   });
 
+  it("accepts an upload_failed event with its pane, media type, size and code, and refuses one whose pane or type is not an id", async () => {
+    const lines: string[] = [];
+    const log = new ClientConnectionLog((line) => lines.push(line), () => 2000);
+    const event = { seq: 1, at: 1000, connection: 1, kind: "upload_failed", socket_state: 1, visibility: "visible", online: true, pane_id: "w1:p3", content_type: "image/heic", bytes: 7815623, error: "upload_timeout", elapsed_ms: 30500 };
+    expect((await log.handle(request(body({ events: [event] })), "peer")).status).toBe(204);
+    expect(JSON.parse(lines[0]!).events).toEqual([event]);
+    expect((await log.handle(request(body({ events: [{ ...event, pane_id: "../private path" }] })), "peer 2")).status).toBe(400);
+    expect((await log.handle(request(body({ events: [{ ...event, content_type: "private text" }] })), "peer 3")).status).toBe(400);
+    expect(lines).toHaveLength(1);
+  });
+
   it("accepts resume_held and resume_released events with wait duration, count and result", async () => {
     const lines: string[] = [];
     const log = new ClientConnectionLog((line) => lines.push(line), () => 2000);

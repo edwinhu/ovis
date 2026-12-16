@@ -1,6 +1,6 @@
 import { beginSessionMove, currentCodexTarget, namesSession, paneKey, sessionNow } from "./liveSessions.ts";
 import type { SeenFinish, SeenPresentation } from "../../../../packages/protocol/seen.ts";
-import { resumeConnectionTraces } from "./connectionTrace.ts";
+import { recordUploadFailure, resumeConnectionTraces } from "./connectionTrace.ts";
 import type { SystemReport } from "../../../../packages/protocol/system.ts";
 import type { MovePlanResponse } from "../../../../packages/protocol/runtime-move.ts";
 import { parseSystemReport } from "./systemReport.ts";
@@ -9,6 +9,7 @@ import { LOCAL_MACHINE, machinePath } from "../../../../packages/protocol/machin
 import type { ConversationResponse, InteractivePrompt, DeviceKind, PaneDirection, PaneReadResult, SlashCommand, SplitPaneDirection } from "../../../../packages/protocol/protocol.ts";
 import type { TelemetryChange, TelemetryStatus } from "../../../../packages/protocol/telemetry.ts";
 import { MAX_ATTACHMENT_BYTES } from "../../../../packages/protocol/attachments.ts";
+import { TRACE_ERROR } from "../../../../packages/protocol/submit.ts";
 import { uploadableImage } from "./composerImageMime.ts";
 import { t } from "./i18n.ts";
 import { chatReadDeadlineMs, withChatReadDeadline } from "./chatReadDeadline.ts";
@@ -360,12 +361,45 @@ export function assertAttachable(file: Blob): void {
   if (file.size > MAX_ATTACHMENT_BYTES) throw new AttachmentTooLargeError(file instanceof File && file.name ? file.name : file.type || "file", file.size);
 }
 
+/**
+ * How long an upload may take: 30 s, plus its body at 64 KB/s, a slow mobile link. A POST that stalls (a phone
+ * changing networks) otherwise never ends, and its tile holds Attach and Send off until the page reloads.
+ */
+export function uploadDeadlineMs(bodyBytes: number): number {
+  return 30_000 + Math.ceil(bodyBytes / 64);
+}
+
 /** Any file: an image is stored as a paste, anything else under its own (sanitised) name. */
 export async function uploadPaneImage(paneId: string, file: Blob, machineId = "local"): Promise<string> {
-  assertAttachable(file);
-  const image = await uploadableImage(file);
-  const data = base64FromBytes(new Uint8Array(await image.arrayBuffer()));
-  return (await host.panes.uploadAttachment(paneId, data, image.type, machineId, image instanceof File ? image.name : undefined)).path;
+  const started = Date.now();
+  try {
+    assertAttachable(file);
+    const image = await uploadableImage(file);
+    const data = base64FromBytes(new Uint8Array(await image.arrayBuffer()));
+    const name = image instanceof File ? image.name : undefined;
+    try {
+      return (await withChatReadDeadline((signal) => host.panes.uploadAttachment(paneId, data, image.type, machineId, name, signal), uploadDeadlineMs(data.length))).path;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "TimeoutError") throw new DOMException(t("The upload did not finish in time. Try again."), "TimeoutError");
+      throw error;
+    }
+  } catch (error) {
+    recordUploadFailure(machineId, {
+      pane_id: paneId, content_type: file.type.toLowerCase().split(";", 1)[0]!.trim() || "application/octet-stream", bytes: file.size,
+      error: uploadFailureCode(error), elapsed_ms: Date.now() - started, ...(error instanceof ApiError ? { code: error.status } : {}),
+    });
+    throw error;
+  }
+}
+
+/** What a failed upload's trace says went wrong: the server's own code, or what ended it here; never its message. */
+function uploadFailureCode(error: unknown): string {
+  if (error instanceof AttachmentTooLargeError) return "too_large";
+  if (error instanceof ApiError) return error.code !== null && TRACE_ERROR.test(error.code) ? error.code : `http_${error.status}`;
+  if (error instanceof DOMException && error.name === "TimeoutError") return "upload_timeout";
+  if (error instanceof DOMException && error.name === "AbortError") return "upload_aborted";
+  if (error instanceof TypeError) return "network_error";
+  return "upload_failed";
 }
 
 export async function fetchPaneCommands(paneId: string, machineId = "local"): Promise<SlashCommand[]> {
