@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:te
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider, useSettings } from "../lib/settings.ts";
+import * as sheetHistory from "../lib/sheetHistory.ts";
 import * as voiceLib from "../lib/voice.ts";
 import type { VoiceEngine, VoiceInput, VoiceState, VoiceText } from "../lib/voice.ts";
 import { VOICE_MAX_SECONDS } from "../../../../packages/protocol/voice.ts";
@@ -211,6 +212,67 @@ describe("useDictation", () => {
     await box.raise("compositionend");
     box.wait(0);
     expect(box.text()).toBe("first dictation Second part.");
+  });
+});
+
+describe("useDictation on a phone's Back", () => {
+  let page: Page;
+  let engine: { mockRestore(): void } | undefined;
+  let backSpy: { mockRestore(): void } | undefined;
+  let back: { onBack: () => boolean | void; open: boolean | undefined } | null;
+  let calls: string[];
+  let state: VoiceState;
+
+  beforeEach(() => {
+    page = openPage();
+    calls = [];
+    state = "idle";
+    back = null;
+    engine = spyOn(voiceLib, "useVoiceInput").mockImplementation(() => ({
+      available: true, unavailableReason: null, engine: "browser", state, elapsedMs: 0, silent: false, error: null,
+      press: () => {}, release: () => {}, finish: () => { calls.push("finish"); }, cancel: () => { calls.push("cancel"); },
+      bindBars: () => {}, bindRing: () => {}, bindMeter: () => {},
+    }));
+    backSpy = spyOn(sheetHistory, "usePhoneSheetBack").mockImplementation((onBack, open) => { back = { onBack, open }; });
+  });
+
+  afterEach(async () => {
+    await page.close();
+    engine?.mockRestore();
+    backSpy?.mockRestore();
+  });
+
+  async function take(next: VoiceState, active?: boolean) {
+    state = next;
+    const box = { current: null as HTMLTextAreaElement | null };
+    function Field() {
+      useDictation({ mode: "terminal", connected: true, polish: false, box, onNote: () => {}, read: () => "", write: () => {}, ...(active === undefined ? {} : { active }) });
+      return <textarea ref={box} />;
+    }
+    await page.render(<SettingsProvider><Field /></SettingsProvider>);
+  }
+
+  // Android's Back (Ovis Car's WebView, a phone browser) is the one control a thumb always reaches:
+  // with a take running it ends the take, as the pill's Done does, instead of leaving the page under it
+  it("holds a Back entry only while a take runs", async () => {
+    await take("idle");
+    expect(back?.open).toBe(false);
+    await take("recording");
+    expect(back?.open).toBe(true);
+    await take("recording", false);
+    expect(back?.open).toBe(false);
+  });
+
+  it("finishes a recording take on Back, keeping what was said", async () => {
+    await take("recording");
+    expect(back?.onBack()).toBeUndefined();
+    expect(calls).toEqual(["finish"]);
+  });
+
+  it("refuses Back while the take is being transcribed, so its words still land", async () => {
+    await take("transcribing");
+    expect(back?.onBack()).toBe(false);
+    expect(calls).toEqual([]);
   });
 });
 

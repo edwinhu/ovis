@@ -7,8 +7,9 @@ import "./VoiceInput.css";
 import { cn } from "./ui/cn.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { useSettings, wantsVoiceInput } from "../lib/settings.ts";
+import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { isMacPlatform, isVoiceShortcut } from "../lib/shortcuts.ts";
-import { applyDictation, useVoiceInput, type InsertedSpan, type VoiceError, type VoiceInput, type VoiceText, type VoiceUnavailable } from "../lib/voice.ts";
+import { applyDictation, pillPlace, useVoiceInput, type InsertedSpan, type VoiceError, type VoiceInput, type VoiceText, type VoiceUnavailable } from "../lib/voice.ts";
 import { VOICE_MAX_SECONDS, type VoiceMode } from "../../../../packages/protocol/voice.ts";
 
 function errorNote(t: Translate, error: VoiceError | VoiceUnavailable): string | null {
@@ -206,6 +207,13 @@ export function useDictation(options: DictationOptions): Dictation {
     return () => onDictating(false);
   }, [active, onDictating]);
 
+  // a phone's Back ends the take as the pill's Done does: it is the one control always in reach, and
+  // with no entry of its own it would leave the page (Ovis Car's WebView goes back) with the mic open
+  usePhoneSheetBack(() => {
+    if (voiceRef.current.state === "transcribing") return false;
+    voiceRef.current.finish();
+  }, active && options.active !== false);
+
   useEffect(() => {
     if (!active) return;
     const onKey = (event: KeyboardEvent): void => {
@@ -308,6 +316,24 @@ const PILL_BUTTON_CLASS =
   "voice-pill-button inline-flex flex-none items-center justify-center w-[calc(var(--control-h)-var(--space-1))] h-[calc(var(--control-h)-var(--space-1))] p-0 border-0 rounded-pill cursor-pointer touch-manipulation disabled:opacity-50 disabled:cursor-default [&_svg]:w-[var(--icon-size)] [&_svg]:h-[var(--icon-size)] [@media(pointer:coarse)]:relative [@media(pointer:coarse)]:before:content-[''] [@media(pointer:coarse)]:before:absolute [@media(pointer:coarse)]:before:inset-[min(0px,calc((100%-var(--touch-target))/2))]";
 
 /**
+ * Above the mic where the pill is on screen and its buttons are on top; otherwise over the top edge of
+ * what holds the mic, so Cancel and Done stay in reach (a short visual viewport put them under the header).
+ */
+function placePill(element: HTMLElement): void {
+  element.dataset["place"] = "above";
+  const viewport = window.visualViewport;
+  const view = viewport
+    ? { top: viewport.offsetTop, left: viewport.offsetLeft, bottom: viewport.offsetTop + viewport.height, right: viewport.offsetLeft + viewport.width }
+    : { top: 0, left: 0, bottom: window.innerHeight, right: window.innerWidth };
+  const onTop = typeof document.elementFromPoint !== "function" || [...element.querySelectorAll("button")].every((button) => {
+    const box = button.getBoundingClientRect();
+    const hit = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+    return hit !== null && element.contains(hit);
+  });
+  element.dataset["place"] = pillPlace(element.getBoundingClientRect(), view, onTop);
+}
+
+/**
  * Always mounted, so CSS transitions carry both ways (a cancel mid-entrance reverses) and the
  * live region exists before it speaks.
  */
@@ -319,14 +345,32 @@ export function VoiceRecordingPill({ dictation, align }: { dictation: Dictation;
   const seconds = Math.floor(voice.elapsedMs / 1000);
   const left = VOICE_MAX_SECONDS - seconds;
   const ending = state === "recording" && left <= 10;
+  const pill = useRef<HTMLDivElement>(null);
+  // every render while open (the timer ticks once a second), since the field under it grows as words land
+  useLayoutEffect(() => { if (open && pill.current) placePill(pill.current); });
+  useEffect(() => {
+    const element = pill.current;
+    if (!open || !element) return;
+    const place = (): void => placePill(element);
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", place);
+    viewport?.addEventListener("scroll", place);
+    window.addEventListener("resize", place);
+    return () => {
+      viewport?.removeEventListener("resize", place);
+      viewport?.removeEventListener("scroll", place);
+      window.removeEventListener("resize", place);
+    };
+  }, [open]);
   const label = state === "transcribing" ? t("Transcribing…")
     : state === "starting" ? t("Ready…")
     : voice.silent ? t("No microphone input")
     : t("Recording");
   return (
     <div
+      ref={pill}
       className={cn(
-        "voice-pill absolute bottom-[calc(100%+var(--space-2))] z-[var(--z-popover)] flex items-center gap-[var(--space-2)] max-w-[calc(100%-var(--space-4))] h-[calc(var(--control-h)+var(--space-1))] px-[var(--space-1)] py-0 [border:var(--hairline)_solid_var(--border)] rounded-pill bg-elevated shadow-pop text-text-strong text-sm whitespace-nowrap motion-reduce:transition-none motion-reduce:transform-none",
+        "voice-pill absolute bottom-[calc(100%+var(--space-2))] data-[place=over]:top-[var(--space-1)] data-[place=over]:bottom-auto z-[var(--z-popover)] flex items-center gap-[var(--space-2)] max-w-[calc(100%-var(--space-4))] h-[calc(var(--control-h)+var(--space-1))] px-[var(--space-1)] py-0 [border:var(--hairline)_solid_var(--border)] rounded-pill bg-elevated shadow-pop text-text-strong text-sm whitespace-nowrap motion-reduce:transition-none motion-reduce:transform-none",
         align === "start" ? "origin-bottom-left" : "right-[var(--space-2)] origin-bottom-right",
         open
           ? "is-open opacity-100 transform-none visible pointer-events-auto [transition:opacity_var(--dur-base)_var(--ease-spring),transform_var(--dur-base)_var(--ease-spring),visibility_0s]"

@@ -9,6 +9,7 @@ import {
   createVoiceEngine,
   dictationLocale,
   pickVoiceEngine,
+  pillPlace,
   insertAtCaret,
   levelFromRms,
   micErrorReason,
@@ -179,6 +180,38 @@ describe("replaceIfUnchanged", () => {
   it("is null when the user edited the span", () => {
     expect(replaceIfUnchanged("say hullo world", { start: 4, end: 15 }, "hello world", "Hello, world.")).toBeNull();
     expect(replaceIfUnchanged("short", { start: 2, end: 40 }, "ort", "x")).toBeNull();
+  });
+});
+
+describe("pillPlace", () => {
+  // a Pixel's portrait page (412x915) with the keyboard up: the visual viewport is the top 500 px
+  const keyboardUp = { top: 0, left: 0, bottom: 500, right: 412 };
+  const box = (top: number, bottom: number, left = 16, right = 396) => ({ top, bottom, left, right });
+
+  it("keeps the pill above its mic while it is inside the visual viewport and nothing covers its buttons", () => {
+    expect(pillPlace(box(287, 325), keyboardUp, true)).toBe("above");
+  });
+
+  it("moves the pill over its anchor when the space above runs past the visual viewport's top", () => {
+    // a phone on its side with the keyboard up: 180 px of page, and the pill above the composer starts at -4
+    expect(pillPlace(box(-4, 34, 336, 824), { top: 0, left: 0, bottom: 180, right: 915 }, true)).toBe("over");
+  });
+
+  it("moves the pill when its bottom is under the keyboard, or it runs off a side", () => {
+    expect(pillPlace(box(480, 518), keyboardUp, true)).toBe("over");
+    expect(pillPlace(box(287, 325, -2, 396), keyboardUp, true)).toBe("over");
+    expect(pillPlace(box(287, 325, 16, 420), keyboardUp, true)).toBe("over");
+  });
+
+  it("moves the pill when something else is drawn over its Cancel or Done button (the app header)", () => {
+    expect(pillPlace(box(287, 325), keyboardUp, false)).toBe("over");
+  });
+
+  it("measures against the visual viewport's own offset, not the layout viewport's top", () => {
+    // a page the browser panned 300 px up under the keyboard: what is above 300 is off the screen
+    const panned = { top: 300, left: 0, bottom: 800, right: 412 };
+    expect(pillPlace(box(287, 325), panned, true)).toBe("over");
+    expect(pillPlace(box(600, 638), panned, true)).toBe("above");
   });
 });
 

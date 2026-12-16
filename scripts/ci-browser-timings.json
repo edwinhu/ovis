@@ -22,6 +22,7 @@
   "scripts/diff-find-demo-regression.ts": 54,
   "scripts/theme-first-paint-part1-demo-regression.ts": 52,
   "scripts/phone-back-demo-regression.ts": 52,
+  "scripts/dictation-reach-demo-regression.ts": 25,
   "scripts/sidebar-split-part1-demo-regression.ts": 52,
   "scripts/terminal-keyboard-demo-regression.ts": 51,
   "scripts/file-viewer-part2-regression.ts": 51,

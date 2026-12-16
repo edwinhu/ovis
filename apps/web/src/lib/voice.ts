@@ -787,6 +787,19 @@ export function createVoiceEngine(io: EngineIO) {
   };
 }
 
+export interface Edges { top: number; bottom: number; left: number; right: number }
+
+/**
+ * Where the recording pill goes: above its mic, unless there it leaves the visual viewport (a short
+ * one: a phone on its side with the keyboard up) or something else is drawn over its Cancel or Done
+ * (the app header); then over its anchor's top edge, where both stay in reach. `viewport` is the
+ * visual viewport in client coordinates (offsetTop and offsetLeft count, for a page panned under the keyboard).
+ */
+export function pillPlace(pill: Edges, viewport: Edges, buttonsOnTop: boolean): "above" | "over" {
+  const inside = pill.top >= viewport.top && pill.bottom <= viewport.bottom && pill.left >= viewport.left && pill.right <= viewport.right;
+  return inside && buttonsOnTop ? "above" : "over";
+}
+
 /**
  * The engine a take uses for the chosen one: auto prefers the server's key and falls back to the
  * browser's recognition; an explicit choice never falls back, so the mic says why it cannot record.
