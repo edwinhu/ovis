@@ -17,7 +17,7 @@ import { HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneFind, 
 import { paneContext } from "../agents/common/pane-context.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { ompScreenContext } from "../agents/omp/omp-status.ts";
-import { PasteImageError, readImageBody, savePaneImage } from "../services/files/paste.ts";
+import { PasteImageError, logAttachmentFailure, readImageBody, savePaneImage, type AttachmentFields } from "../services/files/paste.ts";
 import { CLAUDE_REWIND_OPEN_MESSAGE } from "../dialogs/claude.ts";
 import { expandedDirectory } from "../services/files/directories.ts";
 import { ConversationDiagnostics } from "../panes/conversation-diagnostics.ts";
@@ -606,35 +606,48 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
 
   if (pathname === "/api/pane/image") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    let payload: { pane_id?: string; content_type?: string; data_base64?: string; name?: string };
-    try {
-      payload = JSON.parse(await readImageBody(request)) as typeof payload;
-    } catch (error) {
-      if (error instanceof PasteImageError) return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
-      return badRequest("invalid_json", "request body must be JSON");
-    }
-    if (!isJsonObject(payload)) return badRequest("invalid_body", "request body must be a JSON object");
-    if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
-    if ((payload.content_type !== undefined && typeof payload.content_type !== "string")
-      || (payload.data_base64 !== undefined && typeof payload.data_base64 !== "string")
-      || (payload.name !== undefined && typeof payload.name !== "string")) {
-      return badRequest("invalid_image", "content_type, data_base64 and name must be strings");
-    }
-    try {
-      const path = await savePaneImage({
-        paneId: payload.pane_id,
-        contentType: payload.content_type ?? "",
-        dataBase64: payload.data_base64 ?? "",
-        name: payload.name,
-      });
-      return jsonResponse({ ok: true, path });
-    } catch (error) {
-      if (error instanceof PasteImageError) {
-        return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
-      }
-      return errorResponse(error);
-    }
+    const seen: AttachmentFields = {};
+    const response = await paneImage(request, seen);
+    if (!response.ok) await logAttachmentFailure(response, seen);
+    return response;
   }
   return null;
+}
+
+/** POST /api/pane/image; `seen`: what the request said of the file, as it is read, for the line a failure logs. */
+async function paneImage(request: Request, seen: AttachmentFields): Promise<Response> {
+  if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+  const announced = Number(request.headers.get("content-length"));
+  if (Number.isFinite(announced) && announced > 0) seen.body_bytes = announced;
+  let payload: { pane_id?: string; content_type?: string; data_base64?: string; name?: string };
+  try {
+    payload = JSON.parse(await readImageBody(request)) as typeof payload;
+  } catch (error) {
+    if (error instanceof PasteImageError) return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
+    return badRequest("invalid_json", "request body must be JSON");
+  }
+  if (!isJsonObject(payload)) return badRequest("invalid_body", "request body must be a JSON object");
+  if (typeof payload.pane_id === "string") seen.pane_id = payload.pane_id;
+  if (typeof payload.content_type === "string") seen.content_type = payload.content_type;
+  if (typeof payload.data_base64 === "string") seen.bytes = Buffer.byteLength(payload.data_base64, "base64");
+  if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
+  if ((payload.content_type !== undefined && typeof payload.content_type !== "string")
+    || (payload.data_base64 !== undefined && typeof payload.data_base64 !== "string")
+    || (payload.name !== undefined && typeof payload.name !== "string")) {
+    return badRequest("invalid_image", "content_type, data_base64 and name must be strings");
+  }
+  try {
+    const path = await savePaneImage({
+      paneId: payload.pane_id,
+      contentType: payload.content_type ?? "",
+      dataBase64: payload.data_base64 ?? "",
+      name: payload.name,
+    });
+    return jsonResponse({ ok: true, path });
+  } catch (error) {
+    if (error instanceof PasteImageError) {
+      return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
+    }
+    return errorResponse(error);
+  }
 }

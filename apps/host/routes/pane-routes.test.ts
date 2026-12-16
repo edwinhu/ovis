@@ -1485,3 +1485,22 @@ it("does not trip the omp start guard for empty HTTP /api/pane/input or /api/pan
     expect(typed).toContain("keys:w:omp-empty:Enter");
   });
 });
+
+it("logs a refused attachment with its pane, media type, size and code, never its name or bytes, and a stored one not at all", async () => {
+  const lines: string[] = [];
+  const info = spyOn(console, "info").mockImplementation((line: unknown) => { lines.push(String(line)); });
+  const post = (body: object) => {
+    const url = new URL("http://x/api/pane/image");
+    return handlePaneRequest(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), url, url.pathname, {}, agents);
+  };
+  try {
+    const refused = await post({ pane_id: "w:p1", content_type: "image/png", data_base64: Buffer.from("private-bytes").toString("base64"), name: "private-name.png" });
+    expect(refused?.status).toBe(400);
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+    const stored = await post({ pane_id: "w:p1", content_type: "image/png", data_base64: png.toString("base64") });
+    expect(stored?.status).toBe(200);
+    const logged = lines.map((line) => JSON.parse(line) as Record<string, unknown>).filter((line) => line["event"] === "attachment.failed");
+    expect(logged).toEqual([{ time: expect.any(String), event: "attachment.failed", pane_id: "w:p1", content_type: "image/png", bytes: 13, code: "invalid_image", status: 400 }]);
+    expect(lines.join("\n")).not.toContain("private-");
+  } finally { info.mockRestore(); }
+});

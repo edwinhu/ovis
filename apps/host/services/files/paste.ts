@@ -19,6 +19,7 @@ import { join, resolve } from "node:path";
 import { imageType } from "../../agents/common/codex-images.ts";
 import { paneGet } from "../../herdr/client.ts";
 import { MAX_ATTACHMENT_BYTES } from "../../../../packages/protocol/attachments.ts";
+import { TRACE_CONTENT_TYPE, TRACE_ERROR, TRACE_PANE_ID } from "../../../../packages/protocol/submit.ts";
 
 export const MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES;
 
@@ -113,6 +114,34 @@ const EXTENSIONS: Record<string, string> = {
   "image/gif": "gif",
   "image/webp": "webp",
 };
+
+/** What an attachment request said of its file, as far as it was read: the pane, the media type, the file's size, or only the body's. */
+export interface AttachmentFields {
+  pane_id?: string;
+  content_type?: string;
+  bytes?: number;
+  body_bytes?: number;
+}
+
+/**
+ * One JSON line in the server log for each attachment the route refused or could not store: the pane, the media type, the
+ * size and the answer's code and status, never the file's name or bytes. The same timestamped console sink as
+ * connection-diagnostics.ts; writing it never changes the answer.
+ */
+export async function logAttachmentFailure(response: Response, seen: AttachmentFields): Promise<void> {
+  try {
+    const answer = await response.clone().json().catch(() => null) as { error?: { code?: unknown } } | null;
+    const code = typeof answer?.error?.code === "string" && TRACE_ERROR.test(answer.error.code) ? answer.error.code : `http_${response.status}`;
+    const type = seen.content_type?.toLowerCase().split(";", 1)[0]?.trim();
+    console.info(JSON.stringify({
+      time: new Date().toISOString(), event: "attachment.failed",
+      ...(seen.pane_id !== undefined && TRACE_PANE_ID.test(seen.pane_id) ? { pane_id: seen.pane_id } : {}),
+      ...(type !== undefined && TRACE_CONTENT_TYPE.test(type) ? { content_type: type } : {}),
+      ...(seen.bytes !== undefined ? { bytes: seen.bytes } : seen.body_bytes !== undefined ? { body_bytes: seen.body_bytes } : {}),
+      code, status: response.status,
+    }));
+  } catch { /* see above */ }
+}
 
 export class PasteImageError extends Error {
   constructor(

@@ -1,9 +1,10 @@
 import { apiFetch } from "./host.ts";
-import { TRACE_ERROR } from "../../../../packages/protocol/submit.ts";
+import { TRACE_CONTENT_TYPE, TRACE_ERROR, TRACE_PANE_ID } from "../../../../packages/protocol/submit.ts";
 import type { ClientConnectionEvent, ClientConnectionEventKind, ClientConnectionTrace } from "../../../../packages/protocol/protocol.ts";
+import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
 
 type Context = Pick<ClientConnectionEvent, "connection" | "socket_state" | "visibility" | "online">;
-type Detail = Partial<Pick<ClientConnectionEvent, "connection" | "socket_state" | "code" | "elapsed_ms" | "pending" | "request_id" | "attempt" | "result" | "error">>;
+type Detail = Partial<Pick<ClientConnectionEvent, "connection" | "socket_state" | "code" | "elapsed_ms" | "pending" | "request_id" | "attempt" | "result" | "error" | "pane_id" | "content_type" | "bytes">>;
 type Post = (trace: ClientConnectionTrace) => Promise<number>;
 
 function browserPost(): Post | null {
@@ -27,6 +28,12 @@ function traceId(): string | null {
 
 const live = new Set<ConnectionTrace>();
 
+/** A failed attachment upload, reported as an incident by the traces of the PC it was for (`machineId`). */
+export function recordUploadFailure(machineId: string, detail: Pick<Detail, "pane_id" | "content_type" | "bytes" | "error" | "code" | "elapsed_ms">): void {
+  const target = machineId === LOCAL_MACHINE ? "local" : "remote";
+  for (const trace of live) if (trace.target === target) trace.record("upload_failed", detail, true);
+}
+
 /** A sign-in on this page lifts the pause a 401 put on reporting; a 403/404 stays disabled. */
 export function resumeConnectionTraces(): void { for (const trace of live) trace.resume(); }
 
@@ -46,7 +53,7 @@ export class ConnectionTrace {
   private signIn = 0;
   private stopped = false;
   private nextPost = -Infinity;
-  private readonly target: "local" | "remote";
+  readonly target: "local" | "remote";
 
   constructor(url: string, private context: () => Context, private post: Post | null = browserPost(), private now: () => number = Date.now) {
     // Retain neither the URL nor machine/host names.
@@ -65,12 +72,14 @@ export class ConnectionTrace {
       };
       // Pick fields explicitly: never accept params, messages, close reasons or arbitrary objects.
       if (detail.socket_state === null || (typeof detail.socket_state === "number" && Number.isInteger(detail.socket_state) && detail.socket_state >= 0 && detail.socket_state <= 3)) event.socket_state = detail.socket_state;
-      for (const key of ["connection", "code", "elapsed_ms", "pending", "request_id", "attempt"] as const) {
+      for (const key of ["connection", "code", "elapsed_ms", "pending", "request_id", "attempt", "bytes"] as const) {
         const value = detail[key];
         if (typeof value === "number" && Number.isFinite(value) && value >= 0) event[key] = Math.min(604_800_000, Math.round(value));
       }
       if (detail.result === "ok" || detail.result === "refused" || detail.result === "pending" || detail.result === "unknown") event.result = detail.result;
       if (typeof detail.error === "string" && TRACE_ERROR.test(detail.error)) event.error = detail.error;
+      if (typeof detail.pane_id === "string" && TRACE_PANE_ID.test(detail.pane_id)) event.pane_id = detail.pane_id;
+      if (typeof detail.content_type === "string" && TRACE_CONTENT_TYPE.test(detail.content_type)) event.content_type = detail.content_type;
       this.events.push(event);
       if (this.events.length > 32) this.events.shift();
       if (incident) {
