@@ -476,6 +476,20 @@ const rowEndsTrimmed = (pasted: string): string | undefined => {
 };
 
 /**
+ * Per Claude pane, the chat message Ovis pasted there and then withheld the Enter for (`submit_partial`): it stays in
+ * Claude's box. The chat's next send of that same text, while the box still holds exactly it, presses only its Enter, as
+ * Send anyway does over a box that holds the message itself, so a retry never leaves two copies in the box. The same
+ * words typed in the terminal by someone else are still refused as a draft.
+ */
+const unconfirmedPastes = new Map<string, string>();
+
+function rememberUnconfirmedPaste(paneId: string, text: string): void {
+  unconfirmedPastes.delete(paneId);
+  unconfirmedPastes.set(paneId, text);
+  if (unconfirmedPastes.size > 128) unconfirmedPastes.delete(unconfirmedPastes.keys().next().value!);
+}
+
+/**
  * Names, in the server log's `submit.refused` line, which of the sites that share one code and message refused a send:
  * the page reads only the code and message, which stay as they were.
  */
@@ -620,6 +634,8 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
     const unsupported = () => new HerdrError("session_target_unsupported", "This operation cannot address the selected conversation. Nothing was sent.");
     if (expectedTarget !== undefined && (!agentOnly || fromTerminal || sendAnyway || clearDraft !== undefined)) throw unsupported();
     let clearedDraft = false;
+    // Claude's box already holds exactly this message: only its Enter goes (unconfirmedPastes)
+    let enterOnly = false;
     let writeStarted = false;
     let sentText = text;
     let command: ReturnType<typeof prepareCommandSend>;
@@ -749,6 +765,8 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           const hasDraft = claudeInputDraft(...reads);
           if (hasDraft && (box === null || box !== confirmation!.box)) throw new InputDraftError(claudeClearableDraft(...reads), identity ?? undefined, box, claudeRefusalMessage(reads[0]));
           if (hasDraft) sendAnywayBox = confirmation!.box;
+          // a box that holds the message itself, as a paste whose Enter was withheld leaves it: a paste over it would send it twice
+          enterOnly = hasDraft && claudeRestoredDraft(reads[0], reads[1], text, true) !== null;
           const now = pendingIdentity(await paneGet(paneId));
           inTime();
           if (now.agent !== "claude" || now.terminalId !== confirmation!.identity.terminalId || now.session !== confirmation!.identity.session) {
@@ -768,7 +786,11 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
         const fault = target && pane && await claudeInputFault(pane);
         if (fault) throw fault;
         if (claude && !sendAnyway) {
-          if (clearDraft === undefined) {
+          if (clearDraft === undefined && target && unconfirmedPastes.get(paneId) === text) {
+            enterOnly = claudeRestoredDraft(...await claudeBoxReads(paneId), text, true) !== null;
+            inTime();
+          }
+          if (clearDraft === undefined && !enterOnly) {
             try {
               await freeClaudeBox(activeWriter, paneId, pane?.agent_status === "working", authorize, arrivedAt + (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS), false, undefined, target);
             } catch (error) {
@@ -799,7 +821,10 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           if (clearDraft !== undefined && text === clearDraft && claudeInputEmpty(...reads)) {
             throw new HerdrError("agent_not_ready", "The named draft is no longer in Claude Code's input box; nothing was cleared or sent");
           }
-          if (claudeInputDraft(...reads)) {
+          if (enterOnly && claudeRestoredDraft(...reads, text, true) === null) {
+            throw new InputDraftError(claudeClearableDraft(...reads), identity ?? undefined, claudeSendAnywayBox(reads[0]), claudeRefusalMessage(reads[0]));
+          }
+          if (claudeInputDraft(...reads) && !enterOnly) {
             // only the draft the user was shown goes, never what has since replaced it
             const draft = claudeClearableDraft(...reads);
             if (clearDraft === undefined || draft !== clearDraft) throw new InputDraftError(draft, identity ?? undefined, clearDraft === undefined ? claudeSendAnywayBox(reads[0]) : null, claudeRefusalMessage(reads[0]));
@@ -1056,6 +1081,16 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           }).catch(() => false);
           inTime();
           bindCommandProcess(paneId, command, seen, pane);
+          if (enterOnly) {
+            // nothing is typed before this Enter: refused, it leaves the box as it was, still the chat's own paste
+            const sentAt = Date.now();
+            const enterTarget = withFinalConfirm(activeWriter, () => confirm({ pasted: message }));
+            try { await inputController.sendKeys(enterTarget.writer, paneId, ["Enter"], { confirm: enterTarget.confirm, guard: () => allowed(inTime) }); }
+            catch { throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "claude_held_paste_enter_unconfirmed"); }
+            unconfirmedPastes.delete(paneId);
+            noteSubmitted(paneId, sent, recorded(command), sentAt);
+            return;
+          }
           const paste = `\u001b[200~${message}\u001b[201~`;
           const pasteTarget = withFinalConfirm(activeWriter, () => confirm(over ? { box: over } : undefined));
           const delivery = inputController.sendText(pasteTarget.writer, paneId, paste, { confirm: pasteTarget.confirm, guard: () => allowed(inTime) }).catch((error: unknown) => {
@@ -1069,7 +1104,11 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           const sentAt = Date.now();
           const enterTarget = withFinalConfirm(activeWriter, () => confirm({ pasted: message, over }));
           try { await inputController.sendKeys(enterTarget.writer, paneId, ["Enter"], { confirm: enterTarget.confirm, guard: allowed }); }
-          catch { throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "claude_enter_unconfirmed"); }
+          catch {
+            rememberUnconfirmedPaste(paneId, text);
+            throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "claude_enter_unconfirmed");
+          }
+          unconfirmedPastes.delete(paneId);
           noteSubmitted(paneId, sent, recorded(command), sentAt);
           return;
         }

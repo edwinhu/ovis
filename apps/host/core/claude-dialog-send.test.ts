@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { HerdrPane, ServerMessage, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { foregroundChoice, forgetAbsentClaudePanes } from "../agents/claude/claude-selection.ts";
 import { HerdrError } from "../herdr/client.ts";
+import { noteSubmitted } from "../panes/command-sends.ts";
 import * as served from "../runtime/capabilities.ts";
 import { ovisWriter } from "../terminal/input-ledger.ts";
 import { createSubmitText, freeClaudeBox, InputDraftError, refusalReason } from "./composer.ts";
@@ -485,6 +486,63 @@ it.skipIf(!linux)("still withholds Enter when a short row in the box is a line b
   calls = [];
   await expect(submit()("w:p1", text, text, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
   expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+});
+
+/**
+ * A message already in Claude's box (the fixture: wrapped onto two rows at 50 columns) goes by its Enter alone when the
+ * chat sends it again, never pasted a second time: the live case pasted a phone message, withheld its Enter, refused the
+ * next send for that draft, and Send anyway pasted a second copy after it, so Claude got the message twice.
+ */
+const [, HELD_TEXT, HELD_ROWS] = WRAPPED[0];
+const HELD = readFileSync(new URL(`../fixtures/${WRAPPED[0][0]}`, import.meta.url), "utf8");
+const HELD_EMPTY = HELD.replace(HELD_ROWS, "❯\u00a0");
+/** The chat's last message sent was another one: a box holding it again would be Claude's restored copy (freeClaudeBox). */
+const sentBefore = (): void => noteSubmitted("w:p1", "an earlier message");
+
+it.skipIf(!linux)("presses only Enter when the chat sends again the paste whose Enter it withheld", async () => {
+  record("idle");
+  sentBefore();
+  // the mode row under the box changes on every read after the paste: the first send's Enter is withheld
+  let pasted = false, unstable = true, reads = 0;
+  screen = HELD_EMPTY;
+  onCall = call => {
+    if (call.method === "pane.send_text") { pasted = true; screen = HELD; }
+    if (call.method === "pane.read" && pasted) screen = unstable && reads++ % 2 === 1 ? HELD.replace("auto mode on", "plan mode on") : HELD;
+  };
+  await foregroundChoice("w:p1");
+  calls = [];
+  await expect(submit()("w:p1", HELD_TEXT, HELD_TEXT, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
+  expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+  unstable = false;
+  calls = [];
+  await submit()("w:p1", HELD_TEXT, HELD_TEXT, Date.now());
+  expect(typed().map(call => [call.method, call.params["keys"]])).toEqual([["pane.send_keys", ["Enter"]]]);
+});
+
+it.skipIf(!linux)("still refuses a send whose words someone typed into Claude's box, typing nothing", async () => {
+  record("idle");
+  sentBefore();
+  screen = HELD;
+  onCall = () => {};
+  await foregroundChoice("w:p1");
+  calls = [];
+  await expect(submit()("w:p1", HELD_TEXT, HELD_TEXT, Date.now())).rejects.toBeInstanceOf(InputDraftError);
+  expect(typed()).toEqual([]);
+});
+
+it.skipIf(!linux).each(["", " "])("Send anyway over a box that holds exactly the message presses only its Enter (%j after it)", async (space) => {
+  record("idle");
+  sentBefore();
+  screen = HELD;
+  onCall = () => {};
+  await foregroundChoice("w:p1");
+  const refused = await submit()("w:p1", HELD_TEXT + space, HELD_TEXT + space, Date.now()).then(() => null, (error: unknown) => error);
+  if (!(refused instanceof InputDraftError) || !refused.identity) throw new Error("Expected InputDraftError");
+  calls = [];
+  await submit()("w:p1", HELD_TEXT + space, HELD_TEXT + space, Date.now(), false, undefined, {
+    sendAnyway: true, confirmation: { draft: refused.draft, identity: refused.identity, box: refused.box },
+  });
+  expect(typed().map(call => [call.method, call.params["keys"]])).toEqual([["pane.send_keys", ["Enter"]]]);
 });
 
 /**
