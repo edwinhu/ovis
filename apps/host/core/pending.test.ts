@@ -216,6 +216,7 @@ function heldCopyBridge(submit: (text: string) => Promise<void> = async () => {}
     heldIds: (to: Client): string[] => told(to).flatMap((frame) => frame.type === "pending-messages" ? frame.held ?? [] : []),
     removed: (to: Client) => told(to).flatMap((frame) => frame.type === "pending-messages" ? frame.removed ?? [] : []),
     answer: (to: Client, id: number) => frames.get(to)!.find((frame) => frame.type === "submit-result" && frame.id === id),
+    status: (to: Client, id: number) => frames.get(to)!.find((frame) => frame.type === "submit-status-result" && frame.id === id),
     resend: (to: Client, id: number, pending: string, pane = "p", generation?: number) => delivery.pendingFrames.submit(to, { type: "submit", id, pane_id: pane, text: "follow-up", payload: "follow-up", delivery: "immediate", resend_id: pending,
       ...(generation !== undefined ? { resend_generation: generation } : {}) }),
     heldAsItsConnectionClosed: () => {
@@ -256,6 +257,43 @@ it.each(["same draft", "bridge", "edited draft", "legacy frame", "different devi
       await submit(next, 2, text, scenario === "edited draft" ? crypto.randomUUID() : command, scenario === "different pane" ? "q" : "p");
       expect(typed).toEqual(scenario === "same draft" || scenario === "bridge" ? ["echo once"] : ["echo once", text]);
       expect(bridge.answer(next, 2)).toMatchObject({ ok: true });
+    } finally { clock.mockRestore(); }
+  });
+
+it.each(["same draft", "in flight", "never sent", "no device", "different browser", "different pane", "expired"] as const)(
+  "tells a returning page whether the draft send whose reply it lost was taken, typing nothing: %s", async (scenario) => {
+    const typed: string[] = [];
+    let now = 0, release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const bridge = heldCopyBridge(async (text) => { typed.push(text); if (scenario === "in flight") await gate; });
+      const first = bridge.tab(), command = crypto.randomUUID();
+      first.send = () => 1; // the reply is lost with the connection
+      if (scenario === "no device") delete first.data.deviceId;
+      const sending = scenario === "never sent" ? Promise.resolve()
+        : bridge.delivery.pendingFrames.submit(first, { type: "submit", id: 1, pane_id: "p", text: "echo once", payload: "echo once", command_key: command });
+      if (scenario === "in flight") for (let turn = 0; turn < 50 && typed.length === 0; turn++) await Promise.resolve();
+      else await sending;
+      bridge.clients.delete(first);
+      bridge.delivery.closeConnection(first);
+      const next = bridge.tab("p", "q");
+      if (scenario === "no device") delete next.data.deviceId;
+      if (scenario === "different browser") next.data.attached.set("p", { keepSize: false, receiptResumeId: crypto.randomUUID() });
+      if (scenario === "expired") now += 10 * 60_000 + 1;
+      const ask = (id: number) => bridge.delivery.pendingFrames["submit-status"](next, { type: "submit-status", id, pane_id: scenario === "different pane" ? "q" : "p", command_key: command });
+      ask(7);
+      const expected = scenario === "same draft" ? "accepted" : scenario === "in flight" ? "pending" : "unknown";
+      expect(bridge.status(next, 7)).toEqual({ type: "submit-status-result", id: 7, pane_id: scenario === "different pane" ? "q" : "p", status: expected });
+      if (scenario === "in flight") {
+        release();
+        await sending;
+        ask(8);
+        expect(bridge.status(next, 8)).toMatchObject({ status: "accepted" });
+      }
+      // a lookup never types: only the original submit did
+      expect(typed).toEqual(scenario === "never sent" ? [] : ["echo once"]);
+      expect(bridge.answer(next, 7)).toBeUndefined();
     } finally { clock.mockRestore(); }
   });
 

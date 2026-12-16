@@ -1,8 +1,9 @@
 import { apiFetch } from "./host.ts";
+import { TRACE_ERROR } from "../../../../packages/protocol/submit.ts";
 import type { ClientConnectionEvent, ClientConnectionEventKind, ClientConnectionTrace } from "../../../../packages/protocol/protocol.ts";
 
 type Context = Pick<ClientConnectionEvent, "connection" | "socket_state" | "visibility" | "online">;
-type Detail = Partial<Pick<ClientConnectionEvent, "connection" | "socket_state" | "code" | "elapsed_ms" | "pending" | "request_id" | "attempt" | "result">>;
+type Detail = Partial<Pick<ClientConnectionEvent, "connection" | "socket_state" | "code" | "elapsed_ms" | "pending" | "request_id" | "attempt" | "result" | "error">>;
 type Post = (trace: ClientConnectionTrace) => Promise<number>;
 
 function browserPost(): Post | null {
@@ -68,7 +69,8 @@ export class ConnectionTrace {
         const value = detail[key];
         if (typeof value === "number" && Number.isFinite(value) && value >= 0) event[key] = Math.min(604_800_000, Math.round(value));
       }
-      if (detail.result === "ok" || detail.result === "refused") event.result = detail.result;
+      if (detail.result === "ok" || detail.result === "refused" || detail.result === "pending" || detail.result === "unknown") event.result = detail.result;
+      if (typeof detail.error === "string" && TRACE_ERROR.test(detail.error)) event.error = detail.error;
       this.events.push(event);
       if (this.events.length > 32) this.events.shift();
       if (incident) {

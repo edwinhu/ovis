@@ -7,6 +7,8 @@ export type SubmitDelivery = NonNullable<SubmitFrame["delivery"]>;
 
 // The host gives a submit 45s to start and two more 10s RPCs to finish.
 export const SUBMIT_TIMEOUT_MS = 90_000;
+/** A connection trace event's `error` (ClientConnectionEvent): a result code, never text. */
+export const TRACE_ERROR = /^[a-z][a-z0-9_]{0,63}$/u;
 
 export const NATIVE_QUEUE_KEYS = {
   claude: ["Enter"], agy: ["Enter"], grok: ["Enter"],

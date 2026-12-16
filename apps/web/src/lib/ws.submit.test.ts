@@ -27,6 +27,7 @@ class FakeSocket extends SocketListeners<any> {
     });
   }
   close(): void { this.readyState = 3; }
+  disconnect(): void { this.readyState = 3; this.emit("close", { code: 1006 }); }
   open(): void { this.readyState = 1; this.emit("open", {}); }
   receive(message: unknown): void { this.emit("message", { data: JSON.stringify(message) }); }
   private emit(type: string, event: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener(event); }
@@ -338,4 +339,97 @@ it("ignores late, malformed and mismatched receipts while honoring a replayed co
     expect(await second).toEqual({ ok: true, replayed: true, pending: copy });
     expect(socket.sent.filter((frame) => ["submit", "input", "keys"].includes(frame.type))).toHaveLength(2);
   } finally { client.close(); }
+});
+
+// The phone's socket drops after a chat draft's submit left and before its receipt came back (a server restart, a
+// network switch, a probe that found the socket dead). The draft send is settled by asking the next connection's
+// bridge whether it took that draft's command key: a lookup that types nothing, so nothing is sent again on its own.
+const KEY = "0c1f5a7e-3b2d-4c5e-8f90-1a2b3c4d5e6f";
+const settledWithin = async <T>(promise: Promise<T>, turns = 20): Promise<T | "unsettled"> => {
+  let value: T | "unsettled" = "unsettled";
+  void promise.then((result) => { value = result; });
+  for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+  return value;
+};
+
+async function lostReceipt(features: string[]) {
+  const { client, socket } = ready(["submit", "ping", ...features]);
+  const sent = socket.next("submit");
+  const result = client.submit("w1:p1", "deploy it", "deploy it", false, "immediate", undefined, false, undefined, undefined, false, false, KEY)!;
+  await sent;
+  socket.disconnect();
+  client.connect();
+  const next = FakeSocket.last;
+  next.open();
+  return { client, next, result };
+}
+
+it.each([
+  ["accepted", {}, { ok: true }],
+  ["refused", { code: "submit_partial", message: "the draft was cleared" }, { ok: false, code: "submit_partial", message: "the draft was cleared" }],
+  ["unknown", {}, { ok: false, code: "disconnected", message: "the connection dropped before the pane confirmed this message" }],
+] as const)("settles a draft send whose receipt the dropped connection lost by the next connection's lookup: %s", async (status, extra, expected) => {
+  const { client, next, result } = await lostReceipt(["submit-status"]);
+  try {
+    expect(await settledWithin(result)).toBe("unsettled");
+    const asked = next.next("submit-status");
+    next.receive(snapshot(["input-ready", "submit", "ping", "submit-status"]));
+    const lookup = await asked;
+    expect(lookup).toEqual({ type: "submit-status", id: lookup.id, pane_id: "w1:p1", command_key: KEY });
+    next.receive({ type: "submit-status-result", id: lookup.id, pane_id: "w1:p1", status, ...extra });
+    expect(await result).toEqual(expected);
+    // nothing the user typed went out on the new connection
+    expect(next.sent.filter((frame) => ["submit", "input", "keys", "insert"].includes(frame.type))).toEqual([]);
+  } finally { client.close(); }
+});
+
+it("asks again while the bridge is still typing the lost draft send, and settles once it answers", async () => {
+  const { client, next, result } = await lostReceipt(["submit-status"]);
+  try {
+    const first = next.next("submit-status");
+    next.receive(snapshot(["input-ready", "submit", "ping", "submit-status"]));
+    const asked = await first;
+    const again = next.next("submit-status");
+    next.receive({ type: "submit-status-result", id: asked.id, pane_id: "w1:p1", status: "pending" });
+    const second = await again;
+    expect(second.command_key).toBe(KEY);
+    next.receive({ type: "submit-status-result", id: second.id, pane_id: "w1:p1", status: "accepted" });
+    expect(await result).toEqual({ ok: true });
+  } finally { client.close(); }
+});
+
+it("settles a lost draft send as not confirmed, asking nothing, when the next bridge cannot look it up", async () => {
+  const { client, next, result } = await lostReceipt([]);
+  try {
+    next.receive(snapshot(["input-ready", "submit", "ping"]));
+    expect(await result).toMatchObject({ ok: false, code: "disconnected" });
+    expect(next.sent.filter((frame) => frame.type === "submit-status")).toEqual([]);
+  } finally { client.close(); }
+});
+
+it("settles a lost draft send as not confirmed when no connection answers within ten seconds", async () => {
+  jest.useFakeTimers();
+  const { client, socket } = ready(["submit", "ping", "submit-status"]);
+  try {
+    const sent = socket.next("submit");
+    const result = client.submit("w1:p1", "deploy it", "deploy it", false, "immediate", undefined, false, undefined, undefined, false, false, KEY)!;
+    await sent;
+    socket.disconnect();
+    expect(await settledWithin(result)).toBe("unsettled");
+    jest.advanceTimersByTime(10_000);
+    expect(await result).toMatchObject({ ok: false, code: "disconnected" });
+  } finally { client.close(); }
+});
+
+it("settles at once a lost send that has no draft key or is queued, as before", async () => {
+  for (const [key, delivery] of [[undefined, "immediate"], [KEY, "queue"]] as const) {
+    const { client, socket } = ready(["submit", "pending-input", "ping", "submit-status"]);
+    try {
+      const sent = socket.next("submit");
+      const result = client.submit("w1:p1", "deploy it", "deploy it", false, delivery, undefined, false, undefined, undefined, false, false, key)!;
+      await sent;
+      socket.disconnect();
+      expect(await settledWithin(result)).toMatchObject({ ok: false, code: "disconnected" });
+    } finally { client.close(); }
+  }
 });

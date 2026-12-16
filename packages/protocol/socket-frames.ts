@@ -190,6 +190,10 @@ export type ClientMessage =
    * At most 32,768 UTF-16 code units and 128 KiB of UTF-8 (packages/protocol/terminal-insert.ts). Never queued
    * or replayed: a connection that drops settles it as not confirmed, and the draft stays. */
   | { type: "insert"; id: number; pane_id: string; text: string }
+  /** (feature "submit-status") Whether this bridge took an immediate chat draft's submit whose result was lost with
+   * its connection, looked up by the draft's `command_key` under the same device, browser and pane scope a retry
+   * replays under. Answered with a submit-status-result of the same id. It never types, queues or changes a receipt. */
+  | { type: "submit-status"; id: number; pane_id: string; command_key: string }
   /** Masked input: revalidate the visible prompt, type literal bytes + Enter immediately.
    * Never queued, retried, sent through agent.prompt, or echoed in a result. */
   | { type: "secret"; id: number; pane_id: string; prompt: string; secret: string }
@@ -224,7 +228,7 @@ export type ClientConnectionEventKind = "connect" | "open" | "connect_timeout" |
   | "pagehide" | "pageshow" | "hidden" | "visible" | "online" | "probe" | "probe_retry"
   | "probe_overdue" | "probe_drop" | "pong" | "submit_sent" | "submit_result" | "submit_timeout"
   | "submit_disconnect" | "input_held" | "probe_input_blocked" | "closing_wait"
-  | "resume_held" | "resume_released";
+  | "resume_held" | "resume_released" | "submit_lookup";
 export interface ClientConnectionEvent {
   seq: number;
   at: number;
@@ -238,7 +242,9 @@ export interface ClientConnectionEvent {
   pending?: number;
   request_id?: number;
   attempt?: number;
-  result?: "ok" | "refused";
+  result?: "ok" | "refused" | "pending" | "unknown";
+  /** a refused submit's result code (`disconnected`, `input_draft`…), never its message */
+  error?: string;
 }
 export interface ClientConnectionTrace {
   client_id: string;
@@ -276,7 +282,7 @@ export interface ClientConnectionTrace {
  * held (typing-lease.ts). Through another PC it holds only when each forwarding PC marked its hop in
  * `typing_lease_hops`.
  */
-export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "input-ledger" | "typing-lease" | "submit" | "pending-input" | "pending-hold" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "session-target" | "pending-target" | "machine-events" | "machine-events-notify" | "terminal-history" | "terminal-modes" | "input-receipt" | "keys-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3";
+export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "input-ledger" | "typing-lease" | "submit" | "pending-input" | "pending-hold" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "session-target" | "pending-target" | "machine-events" | "machine-events-notify" | "terminal-history" | "terminal-modes" | "input-receipt" | "keys-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "submit-status";
 
 /** Where a connection's machine events go on once the PC ends them on its socket (machine-events-ended). */
 export type MachineEventsFallback = "sse" | "poll";
@@ -341,6 +347,10 @@ export type ServerMessage =
    * `typed_now`), the PC's clock (ISO 8601) before it typed anything, as a queued row's `sending_at`:
    * the message's turn is written after it on that clock. An older server never sends it. */
   | { type: "submit-result"; id: number; pane_id: string; ok: boolean; pending?: PendingMessage; replayed?: true; typed_now?: true; sending_at?: string; code?: string; message?: string | undefined; draft?: string; box?: string }
+  /** The answer to a submit-status: `accepted`, the draft was typed; `refused`, its submit ended with this code after
+   * it may have written (an uncertain outcome); `pending`, it is still being typed, ask again; `unknown`, this bridge
+   * holds no receipt for it (never arrived, expired, another scope, or a bridge restarted since). */
+  | { type: "submit-status-result"; id: number; pane_id: string; status: "accepted" | "refused" | "pending" | "unknown"; code?: string; message?: string | undefined }
   | { type: "pending-result"; id: number; pane_id: string; pending_id: string; ok: boolean; code?: string; message?: string }
   /** ok once herdr accepted the inserted bytes (`pane.send_text` answered), never that the program
    * took or ran them; a refusal names why and nothing was typed, except `insert_failed`, whose bytes

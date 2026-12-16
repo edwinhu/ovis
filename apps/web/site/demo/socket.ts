@@ -240,6 +240,10 @@ export class DemoSocket extends EventTarget {
         answer(true);
         break;
       }
+      // the demo keeps no receipt a dropped connection could have lost, and does not list submit-status: nothing to look up
+      case "submit-status":
+        if (Number.isSafeInteger(message.id) && message.pane_id) this.push({ type: "submit-status-result", id: message.id!, pane_id: message.pane_id, status: "unknown" });
+        break;
       case "submit":
         if (!Number.isSafeInteger(message.id) || !message.pane_id || typeof message.text !== "string" || typeof message.payload !== "string") {
           this.push({ type: "error", code: "invalid_submit", message: "id, pane_id, text and payload are required." });

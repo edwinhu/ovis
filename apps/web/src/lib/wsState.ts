@@ -158,7 +158,16 @@ export class SocketState {
   nextSubmit = 1;
   readonly submits = new Map<number, (result: SubmitResult) => void>();
   /** Receipts match the operation and captured target on this connection, never an ID alone. */
-  readonly requests = new Map<number, { type: "submit" | "pending-action" | "secret" | "insert"; paneId: string; queued?: boolean; pendingId?: string }>();
+  readonly requests = new Map<number, { type: "submit" | "pending-action" | "secret" | "insert"; paneId: string; queued?: boolean; pendingId?: string; commandKey?: string }>();
+  /**
+   * Chat draft sends sent at once whose connection ended after the frame left and before its receipt, by command key
+   * (wsSubmit.loseSubmits): each waits, up to LOOKUP_WAIT_MS, for a later connection's bridge to say whether it took
+   * the draft (`submit-status`). The lookup types nothing; nothing is sent again on its own. `askedOn`: the connection
+   * (connectionEpoch) that asked last.
+   */
+  readonly lost = new Map<string, { paneId: string; requestId: number; settle: (result: SubmitResult) => void; timer: number; askedOn: number | null }>();
+  /** a submit-status frame's id, to the command key it asked about */
+  readonly lookups = new Map<number, string>();
   connectionEpoch = 0;
   missedSnapshot: number | null = null;
   checkingSnapshot = false;
