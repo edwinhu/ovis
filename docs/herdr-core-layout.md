@@ -75,10 +75,12 @@ then lays tabs out from the labels and refuses layout changes.
 ### App and SDK edits
 
 `workspaces.createTab` and `workspaces.split` use the same host routes as the app. The selected
-PC scopes every workspace and pane ID. Watch-only devices cannot make either change. Before
-adding a tab the host checks that Ovis can place terminals by label on that PC. A new tab gets
-its own ID and needs no document write, so simultaneous additions keep both tabs. Splits also
-require a writable document with a known schema and a pane in a labeled tab.
+PC scopes every workspace and pane ID. Watch-only devices cannot make either change. A new tab
+is a shell labeled with the workspace's `herdr.space` and a `herdr.tab` ID of its own and needs no
+document write, so simultaneous additions keep both tabs, and it is added where the Herdr app
+arranges the core too: the app shows a terminal with an unknown tab ID as a new tab of that space.
+Splits require a writable document with a known schema and a pane in a labeled tab, so the host
+refuses them where the Herdr app arranges the core.
 
 On a split retry the two panes must still belong to the same tab. If they do not, or both saves
 lose a race, the host returns HTTP 409 (`layout_not_saved`). The shell already started. Read the

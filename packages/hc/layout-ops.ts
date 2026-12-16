@@ -509,10 +509,11 @@ export class LayoutStore {
   /**
    * A new tab of a workspace, starting where that workspace's first pane works, as herdr's does, or
    * at home once that folder is gone, unless `cwd` says. "Other terminals" is no space of the app's:
-   * a tab there is a terminal of its own.
+   * a tab there is a terminal of its own. Where the Herdr app arranges the core it adopts the shell as
+   * a new tab of that space by its labels, so a tab needs no document and is not refused there.
    */
-  async createTab(workspaceId: string, { name, cwd, env, labels }: NewShell & { name?: string | undefined }, readWorkspace = this.options.snapshot) {
-    const { shown, terminals } = await readWorkspace();
+  async createTab(workspaceId: string, { name, cwd, env, labels }: NewShell & { name?: string | undefined }) {
+    const { shown, terminals } = await this.options.snapshot();
     const workspace = shown.workspaces.find((candidate) => candidate.workspace_id === workspaceId);
     if (!workspace && workspaceId !== OTHER_WORKSPACE_ID) throw new AdapterError("workspace_not_found", `workspace ${workspaceId} not found`);
     const worked = shown.panes.find((pane) => pane.workspace_id === workspaceId)?.cwd || undefined;
