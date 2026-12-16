@@ -7,7 +7,7 @@ import { snapshotTimeoutMs } from "./snapshot.ts";
 import type { OvisChannel } from "../../../../packages/sdk/channel.ts";
 import { confirmInput, fenceInput } from "./wsInput.ts";
 import type { AttachState, SocketPorts, SocketState } from "./wsState.ts";
-import { matchesRequest, resolveRequest } from "./wsSubmit.ts";
+import { answerLookup, askLost, matchesRequest, resolveRequest } from "./wsSubmit.ts";
 
 /** Drops from `held` what waits for a pong (no `id`), keeping what waits for its receipt. */
 function keepNumbered<T extends { id?: number }>(held: Map<string, T[]>): void {
@@ -184,7 +184,9 @@ const STEPS: readonly Step[] = [
       conn.watched.clear();
     }
     conn.markFeatures();
+    askLost(conn, ports);
   }),
+  on(["submit-status-result"], (message, conn, ports) => answerLookup(conn, ports, message)),
   on(["error"], (message, _conn, ports) => {
     if (message.code === "attach_held") ports.trace.record("input_held", {}, true);
   }),

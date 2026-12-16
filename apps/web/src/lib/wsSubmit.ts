@@ -1,4 +1,4 @@
-import type { ClientMessage } from "../../../../packages/protocol/protocol.ts";
+import type { ClientMessage, ServerMessage } from "../../../../packages/protocol/protocol.ts";
 import { promptSet } from "../../../../packages/protocol/secret-prompt.ts";
 import { missingSubmitFeature, submitFrame, SUBMIT_TIMEOUT_MS } from "../../../../packages/protocol/submit.ts";
 import type { SubmitDelivery, SubmitResult, SubmitSelection } from "./ws.ts";
@@ -11,6 +11,10 @@ import { PROBE_TIMEOUT_MS, type SocketPorts, type SocketState } from "./wsState.
  */
 
 const FEATURES_WAIT_MS = 2000;
+/** how long a draft send whose receipt a dropped connection lost waits for a later connection to look it up */
+export const LOOKUP_WAIT_MS = 10_000;
+/** how soon a lookup the bridge answered `pending` (still typing it) is asked again */
+const LOOKUP_RETRY_MS = 500;
 
 export const DISCONNECTED: SubmitResult = { ok: false, code: "disconnected", message: "the connection dropped before the pane confirmed this message" };
 const NOT_TRANSMITTED: SubmitResult = { ok: false, code: "not_transmitted", message: "the connection dropped before this message was sent" };
@@ -23,7 +27,7 @@ export function submit(conn: SocketState, ports: SocketPorts, paneId: string, te
   return owned(conn, async (): Promise<SubmitResult> => {
     await Promise.race([conn.featuresSeen, new Promise((resolve) => window.setTimeout(resolve, FEATURES_WAIT_MS))]);
     // a liveness probe in flight is waited out: nothing is sent on a socket that may be dead
-    if (!(await ports.probeSettled(socket))) return NOT_TRANSMITTED;
+    if (!(await ports.probeSettled(socket))) { traceRefusal(ports, undefined, "not_transmitted"); return NOT_TRANSMITTED; }
     if (conn.mode === "observe") return { ok: false, code: "read_only", message: "Observe connections cannot submit messages." };
     // the wait ended before the bridge said what it takes: one that takes `submit` would get the
     // message as raw typed input, past every check it makes before typing (#1591), so nothing is sent
@@ -91,13 +95,16 @@ export function insert(conn: SocketState, ports: SocketPorts, paneId: string, te
 /** Only an acknowledgement callback is retained, never a frame to resend. */
 function submitRequest(conn: SocketState, ports: SocketPorts, message: Extract<ClientMessage, { type: "submit" | "pending-action" | "insert" }>, onSent?: () => void): Promise<SubmitResult> {
   const id = message.id;
-  conn.requests.set(id, { type: message.type, paneId: message.pane_id, ...(message.type === "submit" ? { queued: message.delivery === "queue" || message.delivery === "hold" } : message.type === "pending-action" ? { pendingId: message.pending_id } : {}) });
+  // only a draft sent at once is looked up after a drop: a queued one's receipt carries a copy only a resend recovers
+  const lookedUp = message.type === "submit" && message.delivery === undefined && message.resend_id === undefined && message.command_key !== undefined;
+  conn.requests.set(id, { type: message.type, paneId: message.pane_id, ...(message.type === "submit" ? { queued: message.delivery === "queue" || message.delivery === "hold" } : message.type === "pending-action" ? { pendingId: message.pending_id } : {}),
+    ...(lookedUp ? { commandKey: message.command_key } : {}) });
   const result = new Promise<SubmitResult>((resolve) => {
     conn.submits.set(id, resolve);
     window.setTimeout(() => {
       if (!conn.submits.delete(id)) return;
       conn.requests.delete(id);
-      ports.trace.record("submit_timeout", { request_id: id }, true);
+      ports.trace.record("submit_timeout", { request_id: id, error: "timeout" }, true);
       resolve({ ok: false, code: "timeout", message: "the pane did not confirm this request in time" });
     }, SUBMIT_TIMEOUT_MS);
   });
@@ -113,6 +120,7 @@ function submitRequest(conn: SocketState, ports: SocketPorts, message: Extract<C
       if (conn.submits.has(id) && conn.socket === socket && conn.lastFrameAt <= sentAt) ports.probe();
     }, PROBE_TIMEOUT_MS);
   } catch {
+    traceRefusal(ports, id, "not_transmitted");
     conn.submits.get(id)?.(NOT_TRANSMITTED);
     conn.submits.delete(id);
     conn.requests.delete(id);
@@ -188,8 +196,17 @@ export function matchesRequest(conn: SocketState, id: number, type: "submit" | "
   return request?.type === type && request.paneId === paneId && (type !== "pending-action" || request.pendingId === pendingId);
 }
 
+/** A send that did not go: its request (when it had one) and code in the connection trace, reported as an incident; never its pane or text. */
+function traceRefusal(ports: SocketPorts, requestId: number | undefined, code: string): void {
+  ports.trace.record("submit_result", { ...(requestId === undefined ? {} : { request_id: requestId }), result: "refused", error: code }, true);
+}
+
 export function resolveRequest(conn: SocketState, ports: SocketPorts, id: number, result: SubmitResult): void {
-  if (conn.requests.get(id)?.type !== "secret") ports.trace.record("submit_result", { request_id: id, result: result.ok ? "ok" : "refused" });
+  const request = conn.requests.get(id);
+  if (request && request.type !== "secret") {
+    if (result.ok) ports.trace.record("submit_result", { request_id: id, result: "ok" });
+    else traceRefusal(ports, id, result.code);
+  }
   const settle = conn.submits.get(id);
   conn.submits.delete(id);
   conn.requests.delete(id);
@@ -200,4 +217,94 @@ export function settleSubmits(conn: SocketState, result: SubmitResult): void {
   for (const settle of conn.submits.values()) settle(result);
   conn.submits.clear();
   conn.requests.clear();
+}
+
+/**
+ * The connection ended with these requests unanswered. A chat draft sent at once (it has a command key) may have been
+ * typed before its receipt was lost, so with `lookUp` it waits for a later connection to ask the bridge (askLost);
+ * everything else, and everything when the page is leaving or the socket closing for good, settles as not confirmed.
+ */
+export function loseSubmits(conn: SocketState, ports: SocketPorts, lookUp: boolean): void {
+  conn.lookups.clear();
+  if (!lookUp) settleLost(conn, ports);
+  for (const [id, settle] of conn.submits) {
+    const request = conn.requests.get(id);
+    const key = request?.commandKey;
+    if (!lookUp || request === undefined || key === undefined) {
+      if (request && request.type !== "secret") traceRefusal(ports, id, "disconnected");
+      settle(DISCONNECTED);
+      continue;
+    }
+    const timer = window.setTimeout(() => {
+      const entry = conn.lost.get(key);
+      if (entry?.timer !== timer) return;
+      conn.lost.delete(key);
+      ports.trace.record("submit_lookup", { request_id: id, result: "unknown", error: "lookup_timeout" }, true);
+      settle(DISCONNECTED);
+    }, LOOKUP_WAIT_MS);
+    conn.lost.set(key, { paneId: request.paneId, requestId: id, settle, timer, askedOn: null });
+  }
+  conn.submits.clear();
+  conn.requests.clear();
+}
+
+/** Every draft send still waiting for a lookup settles as not confirmed (the socket closed for good, or the page left). */
+export function settleLost(conn: SocketState, ports?: SocketPorts): void {
+  for (const entry of conn.lost.values()) {
+    window.clearTimeout(entry.timer);
+    ports?.trace.record("submit_result", { request_id: entry.requestId, result: "refused", error: "disconnected" }, true);
+    entry.settle(DISCONNECTED);
+  }
+  conn.lost.clear();
+  conn.lookups.clear();
+}
+
+/**
+ * This connection's bridge said what it takes: ask it about each lost draft send not asked on this connection yet. A
+ * bridge without `submit-status` cannot answer, so they settle as not confirmed, as before. Nothing is typed.
+ */
+export function askLost(conn: SocketState, ports: SocketPorts): void {
+  if (conn.lost.size === 0 || !conn.featuresKnown || !ports.connected()) return;
+  if (!conn.features.has("submit-status")) { settleLost(conn, ports); return; }
+  for (const [key, entry] of conn.lost) {
+    if (entry.askedOn === conn.connectionEpoch) continue;
+    ask(conn, ports, key, entry);
+  }
+}
+
+function ask(conn: SocketState, ports: SocketPorts, key: string, entry: { paneId: string; requestId: number; askedOn: number | null }): void {
+  const id = conn.nextSubmit++;
+  entry.askedOn = conn.connectionEpoch;
+  conn.lookups.set(id, key);
+  try {
+    ports.rawSend({ type: "submit-status", id, pane_id: entry.paneId, command_key: key });
+    ports.trace.record("submit_lookup", { request_id: entry.requestId });
+  } catch {
+    // the connection is ending: the next one asks again
+    conn.lookups.delete(id);
+    entry.askedOn = null;
+  }
+}
+
+export function answerLookup(conn: SocketState, ports: SocketPorts, message: Extract<ServerMessage, { type: "submit-status-result" }>): void {
+  const key = conn.lookups.get(message.id);
+  const entry = key === undefined ? undefined : conn.lost.get(key);
+  if (key === undefined || entry === undefined || entry.paneId !== message.pane_id) return;
+  conn.lookups.delete(message.id);
+  if (message.status === "pending") {
+    ports.trace.record("submit_lookup", { request_id: entry.requestId, result: "pending" });
+    const epoch = conn.connectionEpoch;
+    window.setTimeout(() => {
+      if (conn.lost.get(key) === entry && conn.connectionEpoch === epoch && ports.connected()) ask(conn, ports, key, entry);
+    }, LOOKUP_RETRY_MS);
+    return;
+  }
+  conn.lost.delete(key);
+  window.clearTimeout(entry.timer);
+  const result: SubmitResult = message.status === "accepted" ? { ok: true }
+    : message.status === "refused" ? { ok: false, code: message.code ?? "submit_failed", message: message.message ?? "the pane did not take the message" }
+    : DISCONNECTED;
+  ports.trace.record("submit_lookup", { request_id: entry.requestId, result: result.ok ? "ok" : message.status === "refused" ? "refused" : "unknown",
+    ...(result.ok ? {} : { error: result.code }) }, !result.ok);
+  entry.settle(result);
 }

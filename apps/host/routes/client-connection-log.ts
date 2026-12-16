@@ -1,7 +1,8 @@
 import type { ClientConnectionEvent, ClientConnectionEventKind, ClientConnectionTrace } from "../../../packages/protocol/protocol.ts";
 import { badRequest, jsonResponse } from "../platform/http.ts";
+import { TRACE_ERROR } from "../../../packages/protocol/submit.ts";
 
-const KINDS: readonly ClientConnectionEventKind[] = ["connect", "open", "connect_timeout", "close", "socket_error", "pagehide", "pageshow", "hidden", "visible", "online", "probe", "probe_retry", "probe_overdue", "probe_drop", "pong", "submit_sent", "submit_result", "submit_timeout", "submit_disconnect", "input_held", "probe_input_blocked", "closing_wait", "resume_held", "resume_released"];
+const KINDS: readonly ClientConnectionEventKind[] = ["connect", "open", "connect_timeout", "close", "socket_error", "pagehide", "pageshow", "hidden", "visible", "online", "probe", "probe_retry", "probe_overdue", "probe_drop", "pong", "submit_sent", "submit_result", "submit_timeout", "submit_disconnect", "input_held", "probe_input_blocked", "closing_wait", "resume_held", "resume_released", "submit_lookup"];
 const MAX_BYTES = 8192;
 // Report bodies read at once, server-wide: 16 x 8 KiB at most, whatever peer keys callers rotate.
 const MAX_READING = 16;
@@ -31,8 +32,12 @@ function readTrace(value: unknown): ClientConnectionTrace | null {
       }
     }
     if (row.result !== undefined) {
-      if (row.result !== "ok" && row.result !== "refused") return null;
+      if (row.result !== "ok" && row.result !== "refused" && row.result !== "pending" && row.result !== "unknown") return null;
       event.result = row.result;
+    }
+    if (row.error !== undefined) {
+      if (typeof row.error !== "string" || !TRACE_ERROR.test(row.error)) return null;
+      event.error = row.error;
     }
     events.push(event);
   }

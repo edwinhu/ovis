@@ -362,7 +362,8 @@ export class HerdrSocket {
     wsInput.loseUnconfirmed(this.conn);
     for (const handler of this.conn.disconnectHandlers) handler();
     this.conn.markFeatures();
-    wsSubmit.settleSubmits(this.conn, wsSubmit.DISCONNECTED);
+    // a draft sent at once is looked up on the next connection, unless the page is leaving (no next one comes)
+    wsSubmit.loseSubmits(this.conn, this.ports, !this.conn.left && !this.conn.disposed);
   }
 
   private stopOutput(): void {
@@ -1086,6 +1087,7 @@ export class HerdrSocket {
     this.conn.socket?.dispose();
     this.conn.socket = null;
     wsSubmit.settleSubmits(this.conn, wsSubmit.DISCONNECTED);
+    wsSubmit.settleLost(this.conn);
     this.conn.handlers.clear();
     this.conn.disconnectHandlers.clear();
     this.conn.beforeReplayHandlers.clear();

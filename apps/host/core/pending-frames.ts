@@ -6,7 +6,7 @@
 import { InputDraftError, pendingFault, pendingText, submitFraming } from "./composer.ts";
 import { type Client, type SocketLike, connectionOf, send } from "./connections.ts";
 import { ATTACH_HELD_MESSAGE } from "./terminal-process.ts";
-import type { HerdrPane, PendingMessage, PendingRemoval } from "../../../packages/protocol/protocol.ts";
+import type { HerdrPane, PendingMessage, PendingRemoval, ServerMessage } from "../../../packages/protocol/protocol.ts";
 import { agentGet, HerdrError, type ProcessInfo } from "../herdr/client.ts";
 import { noteSubmitted, prepareCommandSend } from "../panes/command-sends.ts";
 import { shownInputBox } from "../agents/claude/claude-input.ts";
@@ -25,6 +25,15 @@ import { RECEIPT_RESUME_ID } from "../../../packages/protocol/receipt-resume.ts"
 import { AGENT_NOT_READY, type PendingContextRead, TARGET_CHANGED, type createPendingTextDispatch } from "./pending-dispatch.ts";
 import { isKnownShellForeground, isStandaloneCodexCommand, verifyAgyArrival, verifyCodexArrival, verifyOmoArrival, windowsShellIdle, type SubmittedTarget } from "./target-guard.ts";
 import type { MessageWriter, Asked, BrowserLease, FirstMessageOwner, Frame, PI_SESSION_UNKNOWN, PendingItem, PendingLease, PendingOwner, PiTypedReceipt, SubmitReply, createPendingDelivery } from "./pending.ts";
+
+/**
+ * One JSON line in the server log for each chat send that did not end typed, whose result could not reach its page, or
+ * that a returning page looked up: the pane and request, never the text. The same timestamped console sink as
+ * connection-diagnostics.ts; writing it never affects delivery.
+ */
+function logSubmit(fields: { event: "submit.refused" | "submit.result_undelivered" | "submit.status"; pane_id: string; request_id: number; ok?: boolean; code?: string | undefined; status?: string; socket: "open" | "closed" }): void {
+  try { console.info(JSON.stringify({ time: new Date().toISOString(), ...fields })); } catch { /* see above */ }
+}
 
 /** What pendingFrames reads of the delivery that made it: the same values and functions, handed over once. */
 export type PendingFramesContext = {
@@ -105,11 +114,13 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             state: message.delivery === "hold" ? "held" as const : "queued" as const };
           commands.set(claim.key, { hash: claim.hash, at: elapsed(), pending, fault });
         }
-        send(client, {
+        const delivered = send(client, {
           type: "submit-result", id: message.id, pane_id: message.pane_id, ok, ...(accepted ? { pending: accepted } : {}), ...(typedNow ? { typed_now: true as const } : {}), ...(code ? { code, message: text } : {}),
           ...(ok && sendingAt ? { sending_at: sendingAt } : {}),
           ...(draft ? { draft } : {}), ...(!draft && typeof box === "string" ? { box } : {}),
-        });
+        }) > 0;
+        // the page that lost this result asks for it by its command key (submit-status) once it is back
+        if (!ok || !delivered) logSubmit({ event: delivered ? "submit.refused" : "submit.result_undelivered", pane_id: message.pane_id, request_id: message.id, ok, code, socket: delivered ? "open" : "closed" });
       };
       if (!Number.isSafeInteger(message.id) || typeof message.pane_id !== "string" || !message.pane_id
         || typeof message.text !== "string" || typeof message.payload !== "string") {
@@ -659,6 +670,35 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         drainPending(message.pane_id);
       } catch (error) { result({ ok: false, ...pendingFault(error, options.herdrFailure) }); }
       return;
+    },
+    /**
+     * Whether the draft send under this command key, scope and pane was taken, from the receipt a retry would replay
+     * (submit's `commands`): it types nothing, queues nothing and leaves every receipt as it is. A connection with no
+     * receipt scope (no paired device, bridge or managed bearer), a key never seen or expired, and a queued copy
+     * (which only a resend recovers, as a held copy) are `unknown`.
+     */
+    "submit-status"(client: Client, message: Frame<"submit-status">): void {
+      if (!Number.isSafeInteger(message.id) || typeof message.pane_id !== "string" || !message.pane_id
+        || typeof message.command_key !== "string" || !RECEIPT_RESUME_ID.test(message.command_key)) {
+        send(client, { type: "error", code: "invalid_submit_status", message: "id must be an integer, pane_id a string and command_key a UUID" });
+        return;
+      }
+      const scoped = client.data.deviceId || client.data.bridge || client.data.managedReceipts;
+      const scope = scoped ? resumeKey(client, message.pane_id, client.data.commandBrowser) : undefined;
+      let answer: Extract<ServerMessage, { type: "submit-status-result" }>["status"] = "unknown";
+      let fault: { code: string; message?: string | undefined } | undefined;
+      // nothing is written, and a revoked device's sockets are closed with it: no typing authority is asked for
+      if (scope) {
+        const key = JSON.stringify([scope, message.pane_id, message.command_key]);
+        const receipt = commands.get(key);
+        if (submitting.has(key)) answer = "pending";
+        else if (receipt && elapsed() - receipt.at < PI_RESUME_MS && !receipt.pending) {
+          fault = receipt.fault;
+          answer = fault ? "refused" : "accepted";
+        }
+      }
+      logSubmit({ event: "submit.status", pane_id: message.pane_id, request_id: message.id, status: answer, code: fault?.code, socket: "open" });
+      send(client, { type: "submit-status-result", id: message.id, pane_id: message.pane_id, status: answer, ...(fault ? { code: fault.code, message: fault.message } : {}) });
     },
   };
   return pendingFrames;
