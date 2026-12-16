@@ -376,12 +376,36 @@ export function viewportShowsLive(scrollBefore: { offset_from_bottom: number } |
   const atBottom = scrollBefore !== null && scrollAfter !== null
     ? scrollBefore.offset_from_bottom === 0 && scrollAfter.offset_from_bottom === 0
     : scrollBefore === null && scrollAfter === null && sameBottom(screenLines(colors).split("\n"), screenLines(live).split("\n"), from);
-  return atBottom && live === before;
+  // counted from the box's top rule (`from`), only the box and what is under it must hold still
+  return atBottom && (from === undefined || from === null ? live === before : sameClaudeBox(live, before));
 }
 
 function sameBottom(colors: string[], live: string[], from?: number | null): boolean {
   if (from === undefined || from === null) return colors.join("\n") === live.join("\n");
   return colors.length === live.length && colors.slice(-from).join("\n") === live.slice(-from).join("\n");
+}
+
+/**
+ * Claude's input box from its top rule to the screen's last row with text, as drawn (colors kept), or null without a
+ * whole box. What runs above the box (an answer streaming in, its spinner, a plugin's band over the prompt) changes by
+ * itself and says nothing of what the box holds.
+ */
+function claudeBoxFromRule(screen: string): string | null {
+  const rows = claudeBoxRows(screen);
+  if (rows === null) return null;
+  const lines = screen.split("\n").map((line) => line.replace(/\r$/, ""));
+  // claudeBoxRows counts from the last row with text
+  while (lines.length > 0 && screenLines(lines.at(-1)!) === "") lines.pop();
+  return lines.slice(-rows).map((line) => line.trimEnd()).join("\n");
+}
+
+/**
+ * Whether two reads of a Claude pane show the same input box, top rule included, at the same place from the bottom and
+ * the same rows under it, colors included when both reads carry them; a screen without a whole box only as the same screen.
+ */
+export function sameClaudeBox(a: string, b: string): boolean {
+  const box = claudeBoxFromRule(a);
+  return box === null ? a === b : claudeBoxRows(a) === claudeBoxRows(b) && box === claudeBoxFromRule(b);
 }
 
 /** How many rows from the bottom Claude's input box starts (its top rule), or null without a whole box. */

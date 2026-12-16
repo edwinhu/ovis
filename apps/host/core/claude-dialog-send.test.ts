@@ -100,7 +100,7 @@ beforeEach(async () => {
         const result = request.method === "pane.get"
           ? { pane: { pane_id: id, workspace_id: "w", tab_id: "w:t1", terminal_id: id, cwd: root, focused: false, revision: 0, agent: "claude", agent_status: status, ...(scroll === undefined ? {} : { scroll }) } }
           : request.method === "pane.process_info" ? { process_info: { pane_id: id, shell_pid: 1, foreground_processes: foreground() } }
-          : request.method === "pane.read" ? { read: { text: screen } }
+          : request.method === "pane.read" ? { read: { text: request.params?.["format"] === "ansi" ? screen : Bun.stripANSI(screen) } }
           : request.method === "pane.scroll_info" ? { scroll: { offset: 0, max: 0 } }
           : {};
         socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
@@ -368,6 +368,58 @@ it.skipIf(!linux)("refuses an immediate Enter when someone replaces the paste", 
     if (call.method === "pane.send_text") screen = [RULE, "❯ someone else's message", RULE].join("\n");
   };
   await expect(submit()("w:p1", "hello", "hello", Date.now())).rejects.toMatchObject({ code: "submit_partial" });
+  expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+});
+
+/**
+ * Claude Code 2.1.348 at work with a draft in its box, read twice 150 ms apart in the colored form: the rows above the
+ * box are its answer streaming in, the box and the rows under it the same. Captured from a real pane, its status line
+ * replaced.
+ */
+const WORKING = [1, 2].map(n => readFileSync(new URL(`../fixtures/claude-working-draft-2.1.348-200-${n}.ansi`, import.meta.url), "utf8"));
+const WORKING_DRAFT = "Is the build green?";
+
+/** The frame with its box's draft (the last place the words are drawn: the answer above quotes them too) replaced. */
+const boxHolding = (frame: string, draft: string): string => {
+  const at = frame.lastIndexOf(WORKING_DRAFT);
+  return frame.slice(0, at) + draft + frame.slice(at + WORKING_DRAFT.length);
+};
+
+/**
+ * Each read of the pane gets the next frame: before the paste its box empty (the screen held still with `stillBefore`),
+ * after it the paste, or what `after` draws. The answer moves on every read before the paste, and every second read
+ * after it, so no two reads a check compares are sure to land on the same frame.
+ */
+const streaming = (after: (frame: string, read: number) => string = frame => frame, stillBefore = false): void => {
+  let pasted = false, reads = 0;
+  const frame = (): string => {
+    const read = reads++;
+    if (pasted) return after(WORKING[Math.floor(read / 2) % 2]!, read);
+    return boxHolding(stillBefore ? WORKING[0]! : WORKING[read % 2]!, "");
+  };
+  screen = frame();
+  onCall = call => {
+    if (call.method === "pane.send_text") pasted = true;
+    if (call.method === "pane.read") screen = frame();
+  };
+};
+
+// the paste refused as agent_blocked, or typed and its Enter withheld as submit_partial with the message left in the box
+it.skipIf(!linux).each([["before and after the paste", false], ["only once the paste is in", true]] as const)(
+  "presses Enter on its paste while Claude's answer streams above the box (%s)", async (_when, stillBefore) => {
+    record("busy");
+    status = "working";
+    streaming(undefined, stillBefore);
+    await sends(WORKING_DRAFT);
+  });
+
+it.skipIf(!linux)("still withholds Enter when the box itself changes between the reads of a working Claude", async () => {
+  record("busy");
+  status = "working";
+  await foregroundChoice("w:p1");
+  streaming((frame, read) => read % 2 === 0 ? frame : boxHolding(frame, `${WORKING_DRAFT} and typed`));
+  calls = [];
+  await expect(submit()("w:p1", WORKING_DRAFT, WORKING_DRAFT, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
   expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
 });
 
