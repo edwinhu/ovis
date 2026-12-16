@@ -465,9 +465,28 @@ async function claudeInputFault(pane: HerdrPane): Promise<HerdrError | undefined
 
 type ClaudeInput = { restored: string } | { box: string } | { clear: string } | { pasted: string; over?: string | null | undefined };
 
-/** `closeMention` / `closeBackslash` append a protective trailing space that hc's text read trims at row end. */
-const protectiveSpaceTrimmed = (pasted: string): string | undefined =>
-  /(?:(?:^|\s)@\S+|\\) $/.test(pasted) ? pasted.slice(0, -1) : undefined;
+/**
+ * The paste as Claude's box reads back in hc's text read, which trims every row's end: without the spaces that end its
+ * lines (`closeMention`'s protective one, or the space a phone keyboard leaves after the last word), undefined when it
+ * has none. Claude trims them from the prompt it submits too.
+ */
+const rowEndsTrimmed = (pasted: string): string | undefined => {
+  const trimmed = pasted.replace(/[ \u00a0]+$/gmu, "");
+  return trimmed !== pasted && trimmed.trim() !== "" ? trimmed : undefined;
+};
+
+/**
+ * Names, in the server log's `submit.refused` line, which of the sites that share one code and message refused a send:
+ * the page reads only the code and message, which stay as they were.
+ */
+export function refusedAt(error: HerdrError, reason: string): HerdrError {
+  return Object.assign(error, { reason });
+}
+
+export function refusalReason(error: unknown): string | undefined {
+  const reason = error instanceof HerdrError ? (error as HerdrError & { reason?: unknown }).reason : undefined;
+  return typeof reason === "string" ? reason : undefined;
+}
 
 export async function claudeInputReady(paneId: string, cols: number | undefined, expected?: ClaudeInput, requireBox = false): Promise<boolean> {
   const [before, colors] = await claudeBoxReads(paneId);
@@ -475,7 +494,7 @@ export async function claudeInputReady(paneId: string, cols: number | undefined,
   // only the box and what is under it must hold still: above it a working Claude's answer streams in
   if (!sameClaudeBox(screen, before) || maskedPrompt(screen, cols) || registry.waits("claude", screen)) return false;
   const pasted = expected && "pasted" in expected ? expected.pasted : undefined;
-  const trimmedPasted = pasted !== undefined ? protectiveSpaceTrimmed(pasted) : undefined;
+  const trimmedPasted = pasted !== undefined ? rowEndsTrimmed(pasted) : undefined;
   const prompt = parseInteractivePrompt("claude", screen);
   // Claude can leave its old invisible-character hint over our paste. Only our exact draft may take Enter.
   if (prompt && !(pasted !== undefined && isClaudeHeld(prompt)
@@ -968,7 +987,7 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
             if (!typed) throw refused ?? error;
             writeStarted = true;
             if (error instanceof HerdrError && error.code === "submit_changed") throw error;
-            throw new HerdrError("submit_partial", "Part of the message was typed into OpenCode's input, but sending was not confirmed. Your chat text stayed here. Check the terminal before sending again.");
+            throw refusedAt(new HerdrError("submit_partial", "Part of the message was typed into OpenCode's input, but sending was not confirmed. Your chat text stayed here. Check the terminal before sending again."), "opencode_enter_unconfirmed");
           }
         }
         // a Codex on the server Ovis started for it takes plain text as a turn of its thread, at rest: nothing joins what
@@ -1050,7 +1069,7 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           const sentAt = Date.now();
           const enterTarget = withFinalConfirm(activeWriter, () => confirm({ pasted: message, over }));
           try { await inputController.sendKeys(enterTarget.writer, paneId, ["Enter"], { confirm: enterTarget.confirm, guard: allowed }); }
-          catch { throw new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE); }
+          catch { throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "claude_enter_unconfirmed"); }
           noteSubmitted(paneId, sent, recorded(command), sentAt);
           return;
         }
@@ -1127,7 +1146,7 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           }
         } catch (error) {
           if (!(error instanceof HerdrError)) throw error;
-          throw new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE);
+          throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "picker_unconfirmed");
         }
       }
       const sentAt = Date.now();
@@ -1141,7 +1160,7 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           || (error instanceof HerdrError && error.code === "cancelled")
           || refusedFirstWrite(error);
         if (enterWithheld && activeWriter.kind === "ovis" && activeWriter.targetGuard) {
-          throw new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE);
+          throw refusedAt(new HerdrError("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE), "enter_withheld");
         }
         refusal(error);
       }
@@ -1150,7 +1169,8 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
     } catch (error) {
       if (clearedDraft || writeStarted) afterWriteFailure?.();
       if (clearedDraft) {
-        throw new HerdrError("submit_partial", "Claude Code's terminal draft was cleared or may have changed, but sending was not confirmed. Your chat text stayed here. Check the terminal before sending again.");
+        throw refusedAt(new HerdrError("submit_partial", "Claude Code's terminal draft was cleared or may have changed, but sending was not confirmed. Your chat text stayed here. Check the terminal before sending again."),
+          `draft_cleared:${refusalReason(error) ?? (error instanceof HerdrError ? error.code : "error")}`);
       }
       throw error;
     }

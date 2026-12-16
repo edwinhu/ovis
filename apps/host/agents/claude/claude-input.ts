@@ -253,6 +253,13 @@ export function claudeFoldedPasteMatches(live: string, pasted: string): boolean 
 }
 
 /**
+ * The widest row Claude Code draws in its input box, `❯ ` or the two-space indent included: two columns short of the
+ * box's rule (2.1.348 at 50 columns breaks a long word at 48, and `❯ ab ab …` at 46, where the next ` ab` would reach
+ * 49). A row as wide, or one the next word would carry past it, is a wrap Claude made, not a line break typed there.
+ */
+const claudeRowLimit = (boxWidth: number): number => boxWidth - 2;
+
+/**
  * Whether `live` holds `over + pasted` after Claude echoes a Send anyway paste, allowing terminal
  * display wraps (with optional 2-space continuation indent) while still rejecting edits or extra
  * spaces/newlines on short rows.
@@ -271,8 +278,8 @@ export function claudeSendAnywayMatches(live: string, over: string, pasted: stri
     const prevWidth = index > 0 ? displayWidth(box.plain[index - 1]!) : 0;
     for (const row of candidates) {
       const firstWord = row.match(/^\S+/)?.[0] ?? "";
-      const wordWrap = index > 0 && row.length > 0 && (prevWidth >= box.width - 1 || (firstWord.length > 0 && prevWidth + 1 + displayWidth(firstWord) > box.width));
-      const charWrap = index > 0 && row.length > 0 && prevWidth >= box.width - 1;
+      const wordWrap = index > 0 && row.length > 0 && (prevWidth >= claudeRowLimit(box.width) || (firstWord.length > 0 && prevWidth + 1 + displayWidth(firstWord) > claudeRowLimit(box.width)));
+      const charWrap = index > 0 && row.length > 0 && prevWidth >= claudeRowLimit(box.width);
       for (const from of at) {
         const starts = index === 0 ? [from]
           : text[from] === "\n" ? [from + 1]
@@ -344,17 +351,25 @@ export function claudeRestoredDraft(live: string, colors: string | null, sent: s
     const text = index === 0 ? withoutIdePill(row.slice(1)).replace(/^[ \u00a0]/, "") : row.replace(/^  /, "");
     return text.replace(/\u00a0/g, " ");
   });
+  // hc's text read trims every row's end: the spaces that end the text's lines (the one a phone keyboard leaves after
+  // the last word) may be gone from the box
+  const full = sent.replace(/\u00a0/g, " ");
+  const trimmed = full.replace(/ +$/gmu, "");
+  return shownAsRows(box, rows, full, forWrite) || (trimmed !== full && shownAsRows(box, rows, trimmed, forWrite)) ? sent : null;
+}
+
+/** Whether a box's rows (claudeRestoredDraft) are `text`, wrapped as Claude wraps it. */
+function shownAsRows(box: { plain: string[]; width: number }, rows: string[], text: string, forWrite: boolean): boolean {
   // walked row by row over the set of places the sent text can be at, never a regex: one built from
   // the rows backtracks exponentially over a box of blank rows
-  const text = sent.replace(/\u00a0/g, " ");
   let at = new Set([0]);
   rows.forEach((row, index) => {
     const next = new Set<number>();
     // A short row followed by another row can be an edit. At a write only a wrap forced by the right edge permits a soft wrap.
     const prevWidth = index > 0 ? displayWidth(box.plain[index - 1]!) : 0;
     const firstWord = row.match(/^\S+/)?.[0] ?? "";
-    const charWrap = index > 0 && row.length > 0 && (!forWrite || prevWidth >= box.width - 1);
-    const wordWrap = charWrap || (index > 0 && row.length > 0 && firstWord.length > 0 && prevWidth + 1 + displayWidth(firstWord) > box.width);
+    const charWrap = index > 0 && row.length > 0 && (!forWrite || prevWidth >= claudeRowLimit(box.width));
+    const wordWrap = charWrap || (index > 0 && row.length > 0 && firstWord.length > 0 && prevWidth + 1 + displayWidth(firstWord) > claudeRowLimit(box.width));
     for (const from of at) {
       const starts = index === 0 ? [from] : text[from] === "\n" ? [from + 1]
         : text[from] === " " ? (wordWrap ? [from, from + 1] : []) : charWrap ? [from] : [];
@@ -362,7 +377,7 @@ export function claudeRestoredDraft(live: string, colors: string | null, sent: s
     }
     at = next;
   });
-  return at.has(text.length) ? sent : null;
+  return at.has(text.length);
 }
 
 /**
@@ -382,7 +397,8 @@ export function viewportShowsLive(scrollBefore: { offset_from_bottom: number } |
 
 function sameBottom(colors: string[], live: string[], from?: number | null): boolean {
   if (from === undefined || from === null) return colors.join("\n") === live.join("\n");
-  return colors.length === live.length && colors.slice(-from).join("\n") === live.slice(-from).join("\n");
+  // the footer under the box as sameClaudeBox reads it: its status line may have counted up between the two reads
+  return colors.length === live.length && claudeBoxRows(colors.join("\n")) === from && sameClaudeBox(colors.join("\n"), live.join("\n"));
 }
 
 /**
@@ -396,7 +412,12 @@ function claudeBoxFromRule(screen: string): string | null {
   const lines = screen.split("\n").map((line) => line.replace(/\r$/, ""));
   // claudeBoxRows counts from the last row with text
   while (lines.length > 0 && screenLines(lines.at(-1)!) === "") lines.pop();
-  return lines.slice(-rows).map((line) => line.trimEnd()).join("\n");
+  const box = lines.slice(-rows).map((line) => line.trimEnd());
+  // under the bottom rule Claude draws its footer, where a status line refreshed every few seconds counts up
+  // (`farm: 1 running (… 13s)`): only its numbers may differ, and its colors say nothing of the box
+  let bottom = box.length - 1;
+  while (bottom > 0 && !boxRule(screenLines(box[bottom]!))) bottom--;
+  return box.map((line, index) => index > bottom ? screenLines(line).replace(/\d+/gu, "0") : line).join("\n");
 }
 
 /**
@@ -408,10 +429,13 @@ export function sameClaudeBox(a: string, b: string): boolean {
   return box === null ? a === b : claudeBoxRows(a) === claudeBoxRows(b) && box === claudeBoxFromRule(b);
 }
 
+/** A rule of Claude's input box, plain or labeled with the session's name. */
+const boxRule = (line: string): boolean => SOLID_RULE_RE.test(line.trim()) || BOX_LABELED_RULE_RE.test(line.trim());
+
 /** How many rows from the bottom Claude's input box starts (its top rule), or null without a whole box. */
 export function claudeBoxRows(screen: string): number | null {
   const plain = screenLines(screen).split("\n");
-  const rule = (line: string): boolean => SOLID_RULE_RE.test(line.trim()) || BOX_LABELED_RULE_RE.test(line.trim());
+  const rule = boxRule;
   let end = plain.length - 1;
   while (end >= 0 && !rule(plain[end]!)) end--;
   if (end < 0) return null;

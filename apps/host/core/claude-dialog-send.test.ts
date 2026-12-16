@@ -7,7 +7,7 @@ import { foregroundChoice, forgetAbsentClaudePanes } from "../agents/claude/clau
 import { HerdrError } from "../herdr/client.ts";
 import * as served from "../runtime/capabilities.ts";
 import { ovisWriter } from "../terminal/input-ledger.ts";
-import { createSubmitText, freeClaudeBox, InputDraftError } from "./composer.ts";
+import { createSubmitText, freeClaudeBox, InputDraftError, refusalReason } from "./composer.ts";
 import { connectionData, type Client } from "./connections.ts";
 import { createPendingDelivery } from "./pending.ts";
 
@@ -421,6 +421,110 @@ it.skipIf(!linux)("still withholds Enter when the box itself changes between the
   calls = [];
   await expect(submit()("w:p1", WORKING_DRAFT, WORKING_DRAFT, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
   expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+});
+
+/**
+ * Claude Code 2.1.348 at rest with the user's status line, colored, right after a chat paste of `test five: reply with
+ * ok ` (a phone keyboard leaves that space after the last word): hc's text read, and Claude's box, end the row without
+ * it. Captured from a real pane, account names replaced.
+ */
+const SPACE_PASTED = readFileSync(new URL("../fixtures/claude-space-paste-2.1.348-200.ansi", import.meta.url), "utf8");
+const SPACE_SHOWN = "test five: reply with ok";
+
+/** Before the paste the fixture's box empty, after it what `after` draws (the fixture as captured by default). */
+const pasting = (after: string): void => {
+  screen = SPACE_PASTED.replace(`❯ ${SPACE_SHOWN}`, "❯ ");
+  onCall = call => { if (call.method === "pane.send_text") screen = after; };
+};
+
+it.skipIf(!linux).each([" ", "   ", " \u00a0"])("presses Enter on a paste that ends in spaces the box does not show (%j)", async (spaces) => {
+  record("idle");
+  pasting(SPACE_PASTED);
+  await sends(`${SPACE_SHOWN}${spaces}`);
+});
+
+it.skipIf(!linux)("still withholds Enter when the box shows other words than a paste that ends in a space", async () => {
+  record("idle");
+  pasting(SPACE_PASTED.replace(SPACE_SHOWN, "test five: reply with"));
+  await foregroundChoice("w:p1");
+  calls = [];
+  const refused = await submit()("w:p1", `${SPACE_SHOWN} `, `${SPACE_SHOWN} `, Date.now()).catch((error: unknown) => error);
+  expect(refused).toMatchObject({ code: "submit_partial" });
+  // the server log's submit.refused line names this site among those that share its code and message
+  expect(refusalReason(refused)).toBe("claude_enter_unconfirmed");
+  expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+});
+
+/**
+ * Claude Code 2.1.348 at rest, 50 columns (a phone), right after a chat paste Claude wrapped onto two rows: its rows
+ * are at most 48 columns wide, two short of the box's rule, so `line,` went to the next row although `❯ count … per
+ * line,` is 50 wide, and the path broke inside a word at 48. Captured from real panes, account names replaced.
+ */
+const WRAPPED = [
+  ["claude-wrapped-paste-2.1.348-50.ansi", "count slowly from 1 to 120, one number per line, nothing else", "❯\u00a0count slowly from 1 to 120, one number per\n  line, nothing else"],
+  ["claude-wrapped-path-2.1.348-50.ansi", "look at /tmp/scratch/some/really/long/path/to/a/file/named/example-file.png please", "❯\u00a0look at /tmp/scratch/some/really/long/path/to/\n  a/file/named/example-file.png please"],
+] as const;
+
+it.skipIf(!linux).each(WRAPPED)("presses Enter on a paste Claude wrapped at its own row width (%s)", async (file, text, rows) => {
+  const pasted = readFileSync(new URL(`../fixtures/${file}`, import.meta.url), "utf8");
+  expect(pasted).toContain(rows);
+  record("idle");
+  screen = pasted.replace(rows, "❯\u00a0");
+  onCall = call => { if (call.method === "pane.send_text") screen = pasted; };
+  await sends(text);
+});
+
+it.skipIf(!linux)("still withholds Enter when a short row in the box is a line break the paste does not have", async () => {
+  const [file, text, rows] = WRAPPED[0];
+  const pasted = readFileSync(new URL(`../fixtures/${file}`, import.meta.url), "utf8");
+  record("idle");
+  screen = pasted.replace(rows, "❯\u00a0");
+  // `per` ends a row that `line,` would still fit on: a line break, not Claude's wrap
+  onCall = call => { if (call.method === "pane.send_text") screen = pasted.replace(rows, "❯\u00a0count slowly from 1 to 120, one number\n  per line, nothing else"); };
+  await foregroundChoice("w:p1");
+  calls = [];
+  await expect(submit()("w:p1", text, text, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
+  expect(typed().map(call => call.method)).toEqual(["pane.send_text"]);
+});
+
+/**
+ * Claude Code 2.1.348 at work, 50 columns, read twice: under its box the status line's `farm: 1 running (… 13s)` row
+ * had been redrawn as `18s`, nothing else from the box's top rule down. Captured from a real pane, the answer above
+ * the box and the account names replaced.
+ */
+const FARM = [1, 2].map(n => readFileSync(new URL(`../fixtures/claude-farm-row-2.1.348-50-${n}.ansi`, import.meta.url), "utf8"));
+
+/** Each read gets the other frame, its box empty before the paste and holding it after; `under` rewrites the second frame. */
+const ticking = (draft: string, under: (frame: string) => string = frame => frame): void => {
+  let pasted = false, reads = 0;
+  const frame = (): string => {
+    const read = reads++;
+    const shown = FARM[read % 2]!.replace("❯ ", `❯ ${pasted ? draft : ""}`);
+    return read % 2 === 1 ? under(shown) : shown;
+  };
+  screen = frame();
+  onCall = call => {
+    if (call.method === "pane.send_text") pasted = true;
+    if (call.method === "pane.read") screen = frame();
+  };
+};
+
+it.skipIf(!linux)("sends while the status line under Claude's box counts up between the reads", async () => {
+  record("busy");
+  status = "working";
+  ticking(WORKING_DRAFT);
+  await sends(WORKING_DRAFT);
+});
+
+it.skipIf(!linux)("still refuses when a row under Claude's box changes more than its numbers between the reads", async () => {
+  record("busy");
+  status = "working";
+  ticking(WORKING_DRAFT, frame => frame.replace(/farm:.*\n/u, "  /btw  Ask a quick side question\n"));
+  await foregroundChoice("w:p1");
+  calls = [];
+  const refused = await submit()("w:p1", WORKING_DRAFT, WORKING_DRAFT, Date.now()).catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(HerdrError);
+  expect(typed().map(call => call.method)).not.toContain("pane.send_keys");
 });
 
 it.skipIf(!linux).each(["first", "second", "space", "blank", "stable"])("checks the restored draft at each Escape (%s)", async when => {

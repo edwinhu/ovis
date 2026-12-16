@@ -3,7 +3,7 @@
  * once, Send now, Discard and Edit, and a held copy sent again. It reads the delivery's state through the values
  * createPendingDelivery hands it once (PendingFramesContext), the same objects its queue, leases and receipts live in.
  */
-import { InputDraftError, pendingFault, pendingText, submitFraming } from "./composer.ts";
+import { InputDraftError, pendingFault, pendingText, refusalReason, submitFraming } from "./composer.ts";
 import { type Client, type SocketLike, connectionOf, send } from "./connections.ts";
 import { ATTACH_HELD_MESSAGE } from "./terminal-process.ts";
 import type { HerdrPane, PendingMessage, PendingRemoval, ServerMessage } from "../../../packages/protocol/protocol.ts";
@@ -28,10 +28,11 @@ import type { MessageWriter, Asked, BrowserLease, FirstMessageOwner, Frame, PI_S
 
 /**
  * One JSON line in the server log for each chat send that did not end typed, whose result could not reach its page, or
- * that a returning page looked up: the pane and request, never the text. The same timestamped console sink as
+ * that a returning page looked up: the pane and request, the refusal's own message and the site that refused it
+ * (`reason`, where several share a code and message), never the text. The same timestamped console sink as
  * connection-diagnostics.ts; writing it never affects delivery.
  */
-function logSubmit(fields: { event: "submit.refused" | "submit.result_undelivered" | "submit.status"; pane_id: string; request_id: number; ok?: boolean; code?: string | undefined; status?: string; socket: "open" | "closed" }): void {
+function logSubmit(fields: { event: "submit.refused" | "submit.result_undelivered" | "submit.status"; pane_id: string; request_id: number; ok?: boolean; code?: string | undefined; message?: string | undefined; reason?: string | undefined; status?: string; socket: "open" | "closed" }): void {
   try { console.info(JSON.stringify({ time: new Date().toISOString(), ...fields })); } catch { /* see above */ }
 }
 
@@ -106,6 +107,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
       let claim: { key: string; hash: string } | undefined;
       let uncertain = false;
       const afterWriteFailure = (): void => { uncertain = true; };
+      let reason: string | undefined;
       const result = (ok: boolean, code?: string, text?: string, accepted?: PendingMessage, draft?: string | null, box?: string | null, typedNow = false, sendingAt?: string) => {
         const fault = !ok && code && uncertain ? { code, message: text } : undefined;
         if ((ok || fault) && claim) {
@@ -120,7 +122,10 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           ...(draft ? { draft } : {}), ...(!draft && typeof box === "string" ? { box } : {}),
         }) > 0;
         // the page that lost this result asks for it by its command key (submit-status) once it is back
-        if (!ok || !delivered) logSubmit({ event: delivered ? "submit.refused" : "submit.result_undelivered", pane_id: message.pane_id, request_id: message.id, ok, code, socket: delivered ? "open" : "closed" });
+        if (!ok || !delivered) {
+          logSubmit({ event: delivered ? "submit.refused" : "submit.result_undelivered", pane_id: message.pane_id, request_id: message.id, ok, code,
+            message: text?.slice(0, 300), reason, socket: delivered ? "open" : "closed" });
+        }
       };
       if (!Number.isSafeInteger(message.id) || typeof message.pane_id !== "string" || !message.pane_id
         || typeof message.text !== "string" || typeof message.payload !== "string") {
@@ -572,6 +577,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
           confirmations.set(message.pane_id, { draft: error.draft, identity: error.identity, box: error.box });
         }
         const fault = pendingFault(error, options.herdrFailure);
+        reason = refusalReason(error);
         result(false, fault.code, fault.message, undefined, error instanceof InputDraftError ? error.draft : null,
           error instanceof InputDraftError && error.identity && error.box !== null ? shownInputBox(error.box) : null);
       } finally {
